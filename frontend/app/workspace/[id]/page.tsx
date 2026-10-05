@@ -296,15 +296,15 @@ export default function WorkspacePage({
             </div>
           </div>
           <p className="text-sm font-medium text-text-primary">
-            {uploading ? "Uploading..." : "Drop a CSV file here or"}
+            {uploading ? "Uploading..." : "Drop a CSV or Excel file here or"}
           </p>
           {!uploading && (
             <label className="mt-2 inline-block cursor-pointer rounded-lg bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent-hover">
               Browse files
-              <input type="file" accept=".csv" onChange={handleFileInput} className="hidden" />
+              <input type="file" accept=".csv,.xlsx" onChange={handleFileInput} className="hidden" />
             </label>
           )}
-          <p className="mt-2 text-xs text-text-tertiary">CSV files up to 5 MB</p>
+          <p className="mt-2 text-xs text-text-tertiary">CSV and Excel (.xlsx) files up to 5 MB</p>
         </div>
 
         {uploadError && (
@@ -319,45 +319,95 @@ export default function WorkspacePage({
           </div>
         ) : (
           <>
-            {/* ── Files list ── */}
+            {/* ── Files + tables list ── */}
             {files.length > 0 && (
               <div className="mb-8">
                 <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-text-tertiary">
                   Uploaded Files
                 </h2>
-                <div className="space-y-2">
+                <div className="space-y-3">
                   {files.map((f) => {
-                    const table = tables.find((t) => t.file_id === f.id);
+                    // All catalog_tables rows that belong to this file.
+                    const fileTables = tables.filter((t) => t.file_id === f.id);
                     return (
-                      <button
-                        key={f.id}
-                        onClick={() => table && setSelectedTableId(table.id)}
-                        className={`flex w-full items-center gap-4 rounded-xl border p-4 text-left transition-colors ${
-                          table && selectedTableId === table.id
-                            ? "border-accent/50 bg-accent-muted"
-                            : "border-border bg-surface hover:bg-surface-hover"
-                        }`}
-                      >
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-muted">
-                          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                            <path d="M4 1h5.5L13 4.5V13a2 2 0 01-2 2H5a2 2 0 01-2-2V3a2 2 0 012-2z" stroke="currentColor" strokeWidth="1.2" className="text-accent" />
-                          </svg>
+                      <div key={f.id} className="overflow-hidden rounded-xl border border-border">
+                        {/* File header row */}
+                        <div className="flex items-center gap-4 border-b border-border bg-surface px-4 py-3">
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-muted">
+                            {f.filename.endsWith(".xlsx") ? (
+                              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                                <rect x="2" y="1" width="12" height="14" rx="1.5" stroke="currentColor" strokeWidth="1.2" className="text-accent" />
+                                <path d="M5 5h6M5 8h6M5 11h4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" className="text-accent" />
+                              </svg>
+                            ) : (
+                              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                                <path d="M4 1h5.5L13 4.5V13a2 2 0 01-2 2H5a2 2 0 01-2-2V3a2 2 0 012-2z" stroke="currentColor" strokeWidth="1.2" className="text-accent" />
+                              </svg>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-text-primary">{f.filename}</p>
+                            <p className="text-xs text-text-tertiary">
+                              {formatBytes(f.size_bytes)}
+                              {f.row_count != null && ` · ${f.row_count.toLocaleString()} rows total`}
+                              {fileTables.length > 1 && ` · ${fileTables.length} sheets`}
+                            </p>
+                          </div>
+                          <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                            f.state === "READY" ? "bg-success/15 text-success"
+                            : f.state === "FAILED" ? "bg-error/15 text-error"
+                            : "bg-warning/15 text-warning"
+                          }`}>
+                            {f.state}
+                          </span>
                         </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-medium text-text-primary">{f.filename}</p>
-                          <p className="text-xs text-text-tertiary">
-                            {formatBytes(f.size_bytes)}
-                            {f.row_count != null && ` · ${f.row_count.toLocaleString()} rows`}
-                          </p>
-                        </div>
-                        <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                          f.state === "READY" ? "bg-success/15 text-success"
-                          : f.state === "FAILED" ? "bg-error/15 text-error"
-                          : "bg-warning/15 text-warning"
-                        }`}>
-                          {f.state}
-                        </span>
-                      </button>
+
+                        {/* Table/sheet rows — one per catalog_tables entry */}
+                        {fileTables.length === 0 && f.state === "READY" && (
+                          <div className="px-4 py-3 text-xs text-text-tertiary">Processing schema…</div>
+                        )}
+                        {fileTables.map((t) => (
+                          <button
+                            key={t.id}
+                            id={`table-btn-${t.id}`}
+                            onClick={() => setSelectedTableId(t.id)}
+                            className={`flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors ${
+                              selectedTableId === t.id
+                                ? "bg-accent-muted text-accent"
+                                : "hover:bg-surface-hover text-text-secondary"
+                            } ${
+                              fileTables.indexOf(t) < fileTables.length - 1
+                                ? "border-b border-border/60"
+                                : ""
+                            }`}
+                          >
+                            {/* Sheet icon for Excel multi-sheet; table icon for CSV */}
+                            {fileTables.length > 1 ? (
+                              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" className="ml-2 shrink-0 opacity-60">
+                                <rect x="1" y="3" width="12" height="8" rx="1" stroke="currentColor" strokeWidth="1.2" />
+                                <path d="M1 6h12" stroke="currentColor" strokeWidth="1.2" />
+                                <path d="M5 3v8" stroke="currentColor" strokeWidth="1.2" />
+                              </svg>
+                            ) : (
+                              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" className="shrink-0 opacity-60">
+                                <rect x="1" y="1" width="12" height="12" rx="1" stroke="currentColor" strokeWidth="1.2" />
+                                <path d="M1 5h12M1 9h12M5 1v12" stroke="currentColor" strokeWidth="1.2" />
+                              </svg>
+                            )}
+                            <span className="min-w-0 flex-1 truncate font-mono text-xs">
+                              {t.name}
+                            </span>
+                            {t.row_count != null && (
+                              <span className="shrink-0 text-xs opacity-60">
+                                {t.row_count.toLocaleString()} rows
+                              </span>
+                            )}
+                            {selectedTableId === t.id && (
+                              <span className="ml-1 shrink-0 text-xs font-medium">← active</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
                     );
                   })}
                 </div>
