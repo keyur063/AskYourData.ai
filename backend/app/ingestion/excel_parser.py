@@ -44,15 +44,31 @@ def _normalise_column_name(name: Any, col_index: int) -> str:
 
 
 def _find_header_row(ws: "openpyxl.worksheet.worksheet.Worksheet") -> int:
-    """Return the 0-based row index of the first non-blank row in the sheet.
+    """Return the 0-based row index of the real header row in the sheet.
 
-    Scans up to _MAX_HEADER_SCAN_ROWS rows. Returns 0 if the sheet appears
-    blank beyond that range (caller will handle the empty-sheet case).
+    Scans up to _MAX_HEADER_SCAN_ROWS rows:
+      - Skips completely blank leading rows.
+      - Skips single-value title / merged banner rows (rows where every
+        non-empty cell has the exact same value, e.g. a merged "Customer
+        Master Data" title spanning A2:C2) whenever a later row within the
+        scan window has 2 or more distinct non-empty values.
+      - Falls back to the first non-blank row for genuine single-column sheets.
+      - Returns 0 if the sheet appears blank within the scan window.
     """
+    first_non_blank: int | None = None
     for row_idx, row in enumerate(ws.iter_rows(max_row=_MAX_HEADER_SCAN_ROWS)):
-        if any(cell.value is not None and str(cell.value).strip() for cell in row):
+        distinct_vals = {
+            str(cell.value).strip()
+            for cell in row
+            if cell.value is not None and str(cell.value).strip()
+        }
+        if not distinct_vals:
+            continue
+        if first_non_blank is None:
+            first_non_blank = row_idx
+        if len(distinct_vals) >= 2:
             return row_idx
-    return 0
+    return first_non_blank if first_non_blank is not None else 0
 
 
 def _sheet_to_dataframe(
@@ -62,11 +78,12 @@ def _sheet_to_dataframe(
     """Convert a single openpyxl worksheet to a DataFrame.
 
     Returns None if the sheet has no usable data.
-    Handles merged cells, offset headers, and unnamed columns.
+    Handles merged cells, merged title banners, offset headers, and unnamed columns.
     """
     # Un-merge cells: openpyxl keeps only the top-left value of a merged
     # range; the rest are empty. We copy the top-left value to every cell
-    # in each merged range before reading, so forward-fill works correctly.
+    # in each merged range before reading, so forward-fill works correctly
+    # and merged title banners collapse to 1 distinct value in _find_header_row.
     # We work on a copy of merge ranges because modifying while iterating fails.
     merged_ranges = list(ws.merged_cells.ranges)
     for merge_range in merged_ranges:
@@ -79,7 +96,7 @@ def _sheet_to_dataframe(
             for cell in row:
                 cell.value = top_left
 
-    # Find the first non-blank row (handles offset / blank leading rows).
+    # Find the real header row (skips blank leading rows and single-value title banners).
     header_row_idx = _find_header_row(ws)
 
     # Read all rows from the worksheet into a list of lists.
@@ -93,6 +110,25 @@ def _sheet_to_dataframe(
     if not data_rows:
         logger.warning("Sheet '%s' has no data rows after header — skipping.", sheet_name)
         return None
+
+    # Drop completely empty columns across header + body (e.g. phantom trailing
+    # columns introduced by a merged title banner wider than the data table).
+    num_cols = max(len(r) for r in data_rows)
+    keep_col_indices = [
+        col_idx
+        for col_idx in range(num_cols)
+        if any(
+            col_idx < len(r) and r[col_idx] is not None and str(r[col_idx]).strip() != ""
+            for r in data_rows
+        )
+    ]
+    if not keep_col_indices:
+        logger.warning("Sheet '%s' has no non-empty columns — skipping.", sheet_name)
+        return None
+    data_rows = [
+        tuple(r[i] if i < len(r) else None for i in keep_col_indices)
+        for r in data_rows
+    ]
 
     header_raw = data_rows[0]
     body_rows = data_rows[1:]

@@ -24,10 +24,12 @@ from pydantic import BaseModel, Field
 
 import re
 
+import duckdb
+
 from app.core.logging import get_logger
 from app.core.security import CurrentUser, require_user
 from app.catalog.service import get_tables, get_table_with_columns
-from app.execution.duckdb_backend import compile_ir, execute_query, ComplexityCapError
+from app.execution.duckdb_backend import compile_ir, execute_query, ComplexityCapError, FileLoadError
 from app.execution.safety_validator import SQLSafetyError
 from app.ingestion.storage import fetch_file
 from app.ir.validator import validate_ir, IRValidationError
@@ -82,6 +84,17 @@ _WRITE_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Strip server filesystem paths (Windows drive paths & Unix system/temp paths)
+# before returning any error string to the client.
+_SERVER_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s'\"<>|]+|/(?:tmp|var|home|Users|app|opt|etc|usr|private)[/][^\s'\"<>|]+)"
+)
+
+
+def _sanitize_error_for_client(message: str) -> str:
+    """Remove server filesystem paths from an error message before returning it."""
+    return _SERVER_PATH_RE.sub("[redacted-path]", message)
+
 
 # ---------------------------------------------------------------------------
 # Endpoint
@@ -127,6 +140,9 @@ async def query_workspace(
 
     table_name = table["name"]
     columns = table.get("columns", [])
+    # source_sheet is the exact Excel sheet name stored at ingestion time.
+    # None for CSV tables. The executor uses this to load the right sheet.
+    source_sheet: str | None = table.get("source_sheet")
 
     # Build column description for the planner prompt
     columns_description = ", ".join(
@@ -198,11 +214,33 @@ async def query_workspace(
             detail="Source file not found.",
         )
 
-    csv_bytes = fetch_file(file_resp.data["storage_path"])
+    try:
+        file_bytes = fetch_file(file_resp.data["storage_path"])
+    except Exception as exc:
+        logger.error(
+            "Source file fetch failed ws=%s table=%s path=%s: %s",
+            ws_id, body.table_id, file_resp.data["storage_path"], exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load the source data file. Please try again or re-upload the file.",
+        ) from exc
 
     # --- Step 7: Execute (L4.2 safety + L4.3 DuckDB + L4.4 caps) ---------
     try:
-        result = execute_query(sql, csv_bytes)
+        result = execute_query(sql, file_bytes, source_sheet=source_sheet)
+    except (FileLoadError, OSError, duckdb.IOException) as exc:
+        # File I/O / parse failure — the LLM cannot fix these, so never invoke
+        # the repair loop. Log the full detail server-side only and return a
+        # clean message with no filesystem paths.
+        logger.error(
+            "File load failed ws=%s table=%s sheet=%s: %s",
+            ws_id, body.table_id, source_sheet, exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load the source data file. Please re-upload the file.",
+        ) from exc
     except SQLSafetyError as exc:
         logger.error("Safety violation in generated SQL: %s", exc)
         raise HTTPException(
@@ -215,7 +253,7 @@ async def query_workspace(
             detail=str(exc),
         ) from exc
     except Exception as exec_err:
-        # --- Step 8: Repair attempt (L6.1) --------------------------------
+        # --- Step 8: Repair attempt (L6.1) — genuine SQL errors only ------
         logger.warning("Execution failed, attempting repair: %s", exec_err)
         try:
             repaired = attempt_repair(
@@ -224,7 +262,8 @@ async def query_workspace(
                 original_sql=sql,
                 error_message=str(exec_err),
                 columns_description=columns_description,
-                csv_bytes=csv_bytes,
+                file_bytes=file_bytes,
+                source_sheet=source_sheet,
             )
             return QueryResponse(
                 columns=repaired["columns"],
@@ -234,12 +273,26 @@ async def query_workspace(
                 ir=repaired["ir"],
                 repaired=True,
             )
+        except (FileLoadError, OSError, duckdb.IOException) as io_err:
+            logger.error(
+                "File load failed during repair ws=%s table=%s sheet=%s: %s",
+                ws_id, body.table_id, source_sheet, io_err,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Could not load the source data file. Please re-upload the file.",
+            ) from io_err
         except QueryRepairFailed as repair_err:
+            logger.error(
+                "Query failed and could not be repaired ws=%s table=%s: original=%s | repair=%s",
+                ws_id, body.table_id, repair_err.original_error, repair_err.repair_error,
+            )
+            safe_error = _sanitize_error_for_client(repair_err.original_error)
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=(
                     f"Query failed and could not be repaired.\n"
-                    f"Original error: {repair_err.original_error}\n"
+                    f"Original error: {safe_error}\n"
                     f"Attempted SQL: {repair_err.original_sql}"
                 ),
             ) from repair_err

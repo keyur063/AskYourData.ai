@@ -250,6 +250,64 @@ class TestOffsetHeader:
         assert df["city"].iloc[0] == "London"
         assert df["population"].iloc[1] == 2_100_000
 
+    def test_blank_row_plus_merged_title_banner_above_header(self):
+        """Blank row + merged title row (e.g. A2:C2) above real header."""
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Customers"
+        ws.append([None, None, None])
+        ws.append(["Customer Master Data", None, None])
+        ws.merge_cells("A2:C2")
+        ws.append(["customer_id", "customer_name", "region"])
+        ws.append(["C101", "Aarav Mehta", "West"])
+        ws.append(["C102", "Diya Shah", "North"])
+        ws.append(["C103", "Kabir Nair", "South"])
+        ws.append(["C104", "Myra Iyer", "East"])
+        ws.append(["C105", "Vihaan Rao", "West"])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        sheets = parse_excel(buf.getvalue())
+        assert len(sheets) == 1
+        name, df = sheets[0]
+        assert name == "Customers"
+        assert list(df.columns) == ["customer_id", "customer_name", "region"]
+        assert len(df) == 5
+        assert df["customer_id"].tolist() == ["C101", "C102", "C103", "C104", "C105"]
+
+    def test_wider_merged_title_drops_phantom_empty_columns(self):
+        """A merged title spanning A2:E2 over a 3-column table does not add empty cols."""
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Report"
+        ws.append([None] * 5)
+        ws.append(["Quarterly Report", None, None, None, None])
+        ws.merge_cells("A2:E2")
+        ws.append(["id", "name", "amount"])
+        ws.append([1, "Alpha", 100])
+        ws.append([2, "Beta", 200])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        _, df = parse_excel(buf.getvalue())[0]
+        assert list(df.columns) == ["id", "name", "amount"]
+        assert len(df) == 2
+
+    def test_single_column_sheet_still_parses(self):
+        """A legitimate single-column sheet does not skip its own header."""
+        raw = _make_workbook(
+            ("Cities", [
+                ["city"],
+                ["London"],
+                ["Paris"],
+            ]),
+        )
+        _, df = parse_excel(raw)[0]
+        assert list(df.columns) == ["city"]
+        assert len(df) == 2
+
 
 # ---------------------------------------------------------------------------
 # Blank sheet handling

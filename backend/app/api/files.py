@@ -219,12 +219,17 @@ async def upload_file_endpoint(
         try:
             columns = infer_schema(df)
             table_name = _derive_table_name(base_stem, sheet_name, len(sheets))
+            # source_sheet: exact original sheet name for Excel, None for CSV.
+            # The executor uses this to load the correct sheet at query time;
+            # don't try to derive it from table_name (which is slugified).
+            source_sheet = sheet_name if ext == ".xlsx" else None
             create_catalog_entry(
                 workspace_id=ws_id,
                 file_id=file_id,
                 table_name=table_name,
                 row_count=len(df),
                 columns=columns,
+                source_sheet=source_sheet,
             )
             logger.info(
                 "catalog entry created file=%s sheet='%s' table='%s' rows=%d",

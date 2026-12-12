@@ -72,7 +72,7 @@ class TestFixableRepair:
             original_sql=_ORIGINAL_SQL,
             error_message='Binder Error: column "revenu" not found',
             columns_description=_COLUMNS_DESC,
-            csv_bytes=_CSV_BYTES,
+            file_bytes=_CSV_BYTES,
         )
 
         assert result["repaired"] is True
@@ -93,7 +93,7 @@ class TestFixableRepair:
             original_sql=_ORIGINAL_SQL,
             error_message='column "revenu" not found',
             columns_description=_COLUMNS_DESC,
-            csv_bytes=_CSV_BYTES,
+            file_bytes=_CSV_BYTES,
         )
 
         call_kwargs = mock_adapter.generate.call_args.kwargs
@@ -126,7 +126,7 @@ class TestUnfixableRepair:
                 original_sql=_ORIGINAL_SQL,
                 error_message="unfixable error",
                 columns_description=_COLUMNS_DESC,
-                csv_bytes=_CSV_BYTES,
+                file_bytes=_CSV_BYTES,
             )
 
         err = exc_info.value
@@ -157,7 +157,7 @@ class TestUnfixableRepair:
                 original_sql=_ORIGINAL_SQL,
                 error_message="original error",
                 columns_description=_COLUMNS_DESC,
-                csv_bytes=_CSV_BYTES,
+                file_bytes=_CSV_BYTES,
             )
 
         err = exc_info.value
@@ -180,7 +180,7 @@ class TestUnfixableRepair:
                 original_sql=_ORIGINAL_SQL,
                 error_message="column not found",
                 columns_description=_COLUMNS_DESC,
-                csv_bytes=_CSV_BYTES,
+                file_bytes=_CSV_BYTES,
             )
 
         msg = str(exc_info.value)

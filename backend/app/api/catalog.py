@@ -34,6 +34,7 @@ class CatalogTableSummary(BaseModel):
     file_id: UUID
     name: str
     row_count: int | None = None
+    source_sheet: str | None = None
     created_at: datetime
 
 
@@ -53,6 +54,7 @@ class CatalogTableDetail(BaseModel):
     file_id: UUID
     name: str
     row_count: int | None = None
+    source_sheet: str | None = None
     created_at: datetime
     columns: list[CatalogColumnOut] = []
 

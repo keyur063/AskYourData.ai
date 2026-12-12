@@ -20,6 +20,7 @@ def create_catalog_entry(
     table_name: str,
     row_count: int,
     columns: list[dict],
+    source_sheet: str | None = None,
 ) -> dict:
     """
     Insert a catalog_tables row + batch of catalog_columns rows.
@@ -30,21 +31,26 @@ def create_catalog_entry(
       table_name   : logical table name (derived from filename, without .csv)
       row_count    : number of data rows
       columns      : list of dicts from schema_inference.infer_schema()
+      source_sheet : exact Excel sheet name (e.g. "Products"); None for CSV tables.
+                     Used by the executor to load the correct sheet at query time.
 
     Returns the inserted catalog_tables row (with id).
     """
     client = service_client()
 
-    # 1. Insert catalog_tables row
+    # 1. Insert catalog_tables row (source_sheet is exact sheet name for Excel, None/NULL for CSV)
+    insert_row: dict = {
+        "workspace_id": workspace_id,
+        "file_id": file_id,
+        "name": table_name,
+        "row_count": row_count,
+        "source_sheet": source_sheet,
+    }
+
     table_result = (
         client
         .table("catalog_tables")
-        .insert({
-            "workspace_id": workspace_id,
-            "file_id": file_id,
-            "name": table_name,
-            "row_count": row_count,
-        })
+        .insert(insert_row)
         .execute()
     )
 

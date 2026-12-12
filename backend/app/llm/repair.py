@@ -12,9 +12,16 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import duckdb
+
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.execution.duckdb_backend import compile_ir, execute_query, ComplexityCapError
+from app.execution.duckdb_backend import (
+    compile_ir,
+    execute_query,
+    ComplexityCapError,
+    FileLoadError,
+)
 from app.execution.safety_validator import SQLSafetyError
 from app.ir.validator import validate_ir, IRValidationError
 from app.llm.adapters.groq_adapter import GroqAdapter
@@ -63,7 +70,8 @@ def attempt_repair(
     original_sql: str,
     error_message: str,
     columns_description: str,
-    csv_bytes: bytes,
+    file_bytes: bytes,
+    source_sheet: str | None = None,
 ) -> dict[str, Any]:
     """Attempt to repair a failed query IR via one LLM call.
 
@@ -73,7 +81,8 @@ def attempt_repair(
         original_sql: The compiled SQL that failed.
         error_message: The DuckDB error message.
         columns_description: Column metadata for context.
-        csv_bytes: The CSV data (for re-execution after repair).
+        file_bytes: Raw file bytes (.csv or .xlsx) for re-execution after repair.
+        source_sheet: Exact Excel sheet name (None for CSV tables).
 
     Returns:
         A dict with ``{"columns": ..., "rows": ..., "sql": ..., "ir": ...,
@@ -134,7 +143,10 @@ def attempt_repair(
         repaired_sql = compile_ir(repaired_ir)
 
         try:
-            result = execute_query(repaired_sql, csv_bytes)
+            result = execute_query(repaired_sql, file_bytes, source_sheet=source_sheet)
+        except (FileLoadError, OSError, duckdb.IOException):
+            # Never loop on file-loading / I/O errors; propagate to caller.
+            raise
         except (SQLSafetyError, ComplexityCapError, Exception) as exc:
             last_error = f"Repaired query still failed: {exc}"
             logger.warning("Repaired query failed on attempt %d: %s", attempt, exc)

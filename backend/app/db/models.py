@@ -95,6 +95,7 @@ class CatalogTable(BaseModel):
     file_id: UUID
     name: str
     row_count: Optional[int] = None
+    source_sheet: Optional[str] = None  # exact Excel sheet name; null for CSV tables
     created_at: datetime
 
 
