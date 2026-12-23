@@ -36,6 +36,12 @@ class QueryStatus(str, enum.Enum):
     failed = "failed"
 
 
+class DetectionMethod(str, enum.Enum):
+    name_similarity = "name_similarity"
+    value_overlap = "value_overlap"
+    manual = "manual"
+
+
 # ---------------------------------------------------------------------------
 # Table models
 # ---------------------------------------------------------------------------
@@ -107,6 +113,23 @@ class CatalogColumn(BaseModel):
     data_type: str
     nullable: bool = True
     sample_values: Optional[list[Any]] = None
+
+
+class Relationship(BaseModel):
+    """Candidate or confirmed relationship between two catalog tables.
+
+    Mirrors db/schema-phase2-delta.sql (`relationships` table).
+    """
+    id: UUID
+    workspace_id: UUID
+    source_table_id: UUID
+    source_column: str
+    target_table_id: UUID
+    target_column: str
+    confidence: float
+    detection_method: DetectionMethod = DetectionMethod.name_similarity
+    confirmed: bool = False
+    created_at: datetime
 
 
 class QueryHistory(BaseModel):
