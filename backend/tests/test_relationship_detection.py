@@ -161,6 +161,10 @@ class FakeQueryBuilder:
         self._payload = payload
         return self
 
+    def delete(self) -> "FakeQueryBuilder":
+        self._op = "delete"
+        return self
+
     def eq(self, column: str, value: Any) -> "FakeQueryBuilder":
         self._filters.append((column, value))
         return self
@@ -203,8 +207,39 @@ class FakeQueryBuilder:
                     ws_val = str(record.get("workspace_id"))
                     if ws_val not in self._allowed_workspaces:
                         raise PermissionError(f"RLS violation inserting into {self._table}")
-                # Enforce relationships directional unique constraint like Postgres
+                if self._table == "catalog_tables":
+                    # Enforce catalog_tables_workspace_id_id_key: UNIQUE (workspace_id, id)
+                    ws_id_key = (str(record["workspace_id"]), str(record["id"]))
+                    for existing in rows:
+                        if (str(existing["workspace_id"]), str(existing["id"])) == ws_id_key:
+                            raise RuntimeError(
+                                'duplicate key value violates unique constraint "catalog_tables_workspace_id_id_key"'
+                            )
+                # Enforce relationships constraints like Postgres
                 if self._table == "relationships":
+                    ws_id_str = str(record["workspace_id"])
+                    src_key = (ws_id_str, str(record["source_table_id"]))
+                    tgt_key = (ws_id_str, str(record["target_table_id"]))
+                    catalog_keys = {
+                        (str(t["workspace_id"]), str(t["id"]))
+                        for t in self._store.tables["catalog_tables"]
+                    }
+                    if src_key not in catalog_keys:
+                        raise RuntimeError(
+                            'insert or update on table "relationships" violates foreign key constraint '
+                            '"relationships_source_workspace_fkey"'
+                        )
+                    if tgt_key not in catalog_keys:
+                        raise RuntimeError(
+                            'insert or update on table "relationships" violates foreign key constraint '
+                            '"relationships_target_workspace_fkey"'
+                        )
+                    conf_val = float(record["confidence"])
+                    if not (0.0 <= conf_val <= 1.0):
+                        raise RuntimeError(
+                            'new row for relation "relationships" violates check constraint '
+                            '"relationships_confidence_check"'
+                        )
                     unique_key = (
                         str(record["source_table_id"]),
                         record["source_column"],
@@ -234,6 +269,26 @@ class FakeQueryBuilder:
                     row.update(self._payload)
                     updated.append(dict(row))
             resp.data = updated
+            return resp
+
+        if self._op == "delete":
+            kept = []
+            deleted = []
+            for row in rows:
+                if self._row_visible(row) and all(str(row.get(k)) == str(v) for k, v in self._filters):
+                    deleted.append(dict(row))
+                else:
+                    kept.append(row)
+            self._store.tables[self._table] = kept
+            # Simulate ON DELETE CASCADE from catalog_tables (workspace_id, id) to relationships
+            if self._table == "catalog_tables" and deleted:
+                deleted_keys = {(str(d["workspace_id"]), str(d["id"])) for d in deleted}
+                self._store.tables["relationships"] = [
+                    rel for rel in self._store.tables["relationships"]
+                    if (str(rel["workspace_id"]), str(rel["source_table_id"])) not in deleted_keys
+                    and (str(rel["workspace_id"]), str(rel["target_table_id"])) not in deleted_keys
+                ]
+            resp.data = deleted
             return resp
 
         raise ValueError(f"Unsupported op {self._op}")
@@ -728,6 +783,102 @@ class TestWorkspaceIsolation:
                 jwt="jwt-for-a",
                 authorized_table_ids=frozenset({"t-a1", "t-a2"}),
             )
+
+    def test_composite_fk_rejects_cross_workspace_target_even_without_app_allowlist(self):
+        ws_a = str(uuid4())
+        ws_b = str(uuid4())
+        t_a1 = str(uuid4())
+        t_b1 = str(uuid4())
+
+        store = FakeSupabaseStore()
+        store.tables["catalog_tables"].extend([
+            {"id": t_a1, "workspace_id": ws_a, "file_id": "f1", "name": "orders", "source_sheet": None},
+            {"id": t_b1, "workspace_id": ws_b, "file_id": "f2", "name": "customers", "source_sheet": None},
+        ])
+
+        cross_ws_target = RelationshipCandidate(
+            workspace_id=ws_a,
+            source_table_id=t_a1,
+            source_column="customer_id",
+            target_table_id=t_b1,
+            target_column="customer_id",
+            confidence=0.95,
+        )
+
+        # Even if called directly without authorized_table_ids, the DB composite FK
+        # relationships_target_workspace_fkey rejects cross-workspace target_table_id.
+        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})):
+            with pytest.raises(RelationshipDetectionError, match="relationships_target_workspace_fkey"):
+                persist_relationships(ws_a, [cross_ws_target], jwt="jwt-for-a")
+
+        assert store.tables["relationships"] == []
+
+    def test_composite_fk_rejects_cross_workspace_source_even_without_app_allowlist(self):
+        ws_a = str(uuid4())
+        ws_b = str(uuid4())
+        t_a1 = str(uuid4())
+        t_b1 = str(uuid4())
+
+        store = FakeSupabaseStore()
+        store.tables["catalog_tables"].extend([
+            {"id": t_a1, "workspace_id": ws_a, "file_id": "f1", "name": "customers", "source_sheet": None},
+            {"id": t_b1, "workspace_id": ws_b, "file_id": "f2", "name": "orders", "source_sheet": None},
+        ])
+
+        cross_ws_source = RelationshipCandidate(
+            workspace_id=ws_a,
+            source_table_id=t_b1,
+            source_column="customer_id",
+            target_table_id=t_a1,
+            target_column="customer_id",
+            confidence=0.95,
+        )
+
+        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})):
+            with pytest.raises(RelationshipDetectionError, match="relationships_source_workspace_fkey"):
+                persist_relationships(ws_a, [cross_ws_source], jwt="jwt-for-a")
+
+        assert store.tables["relationships"] == []
+
+    def test_deleting_catalog_table_cascades_dependent_relationships_in_workspace(self):
+        ws_a = str(uuid4())
+        ws_b = str(uuid4())
+        t_a1, t_a2, t_a3 = str(uuid4()), str(uuid4()), str(uuid4())
+        t_b1, t_b2 = str(uuid4()), str(uuid4())
+
+        store = FakeSupabaseStore()
+        store.tables["catalog_tables"].extend([
+            {"id": t_a1, "workspace_id": ws_a, "file_id": "f1", "name": "orders", "source_sheet": None},
+            {"id": t_a2, "workspace_id": ws_a, "file_id": "f2", "name": "customers", "source_sheet": None},
+            {"id": t_a3, "workspace_id": ws_a, "file_id": "f3", "name": "invoices", "source_sheet": None},
+            {"id": t_b1, "workspace_id": ws_b, "file_id": "f4", "name": "orders", "source_sheet": None},
+            {"id": t_b2, "workspace_id": ws_b, "file_id": "f5", "name": "customers", "source_sheet": None},
+        ])
+        store.tables["catalog_columns"].extend([
+            {"id": "c1", "workspace_id": ws_a, "table_id": t_a1, "name": "customer_id", "data_type": "text"},
+            {"id": "c2", "workspace_id": ws_a, "table_id": t_a2, "name": "customer_id", "data_type": "text"},
+            {"id": "c3", "workspace_id": ws_a, "table_id": t_a3, "name": "customer_id", "data_type": "text"},
+            {"id": "c4", "workspace_id": ws_b, "table_id": t_b1, "name": "customer_id", "data_type": "text"},
+            {"id": "c5", "workspace_id": ws_b, "table_id": t_b2, "name": "customer_id", "data_type": "text"},
+        ])
+
+        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})):
+            detect_and_persist_relationships(ws_a, jwt="jwt-for-a")
+        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_b})):
+            detect_and_persist_relationships(ws_b, jwt="jwt-for-b")
+
+        # ws_a has 3 pairs (orders<->customers, invoices<->customers, orders<->invoices); ws_b has 1 pair
+        assert len(store.tables["relationships"]) == 4
+
+        # Deleting customers (t_a2) cascades the 2 relationships referencing it, preserving orders<->invoices and ws_b
+        store.rls_for({ws_a}).table("catalog_tables").delete().eq("id", t_a2).execute()
+        remaining = store.tables["relationships"]
+        assert len(remaining) == 2
+        assert all(
+            r["source_table_id"] != t_a2 and r["target_table_id"] != t_a2
+            for r in remaining
+        )
+        assert {r["workspace_id"] for r in remaining} == {ws_a, ws_b}
 
 
 # =========================================================================
