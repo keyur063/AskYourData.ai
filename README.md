@@ -82,8 +82,12 @@ frontend/app/
 ### 1. Prerequisites
 - Python 3.11+
 - Node.js
-- A Supabase project (free tier is fine) with the schema in
-  `db/schema-lean.sql` applied
+- A Supabase project (free tier is fine) with the SQL migrations in `db/`
+  applied in the following order:
+  1. `db/schema-lean.sql` — Lean MVP baseline schema and RLS policies
+  2. `db/schema-phase2-delta.sql` — Phase 2 `relationships` table and RLS policy
+  3. `db/schema-phase2-catalog-tables-source-sheet.sql` — nullable `catalog_tables.source_sheet` column for Excel worksheet tracking
+  4. `db/schema-phase2-relationships-workspace-fk.sql` — workspace-scoped composite foreign keys on `relationships`
 - A Groq API key from [console.groq.com](https://console.groq.com) — each
   user of the app provides their own; you'll need one for your own testing
 
