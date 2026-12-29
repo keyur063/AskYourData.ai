@@ -144,7 +144,7 @@ class FakeQueryBuilder:
         self._table = table_name
         self._allowed_workspaces = allowed_workspaces
         self._op: str = "select"
-        self._filters: list[tuple[str, Any]] = []
+        self._filters: list[tuple[str, str, Any]] = []
         self._payload: Any = None
 
     def select(self, _cols: str = "*") -> "FakeQueryBuilder":
@@ -166,8 +166,20 @@ class FakeQueryBuilder:
         return self
 
     def eq(self, column: str, value: Any) -> "FakeQueryBuilder":
-        self._filters.append((column, value))
+        self._filters.append(("eq", column, value))
         return self
+
+    def in_(self, column: str, values: list[Any]) -> "FakeQueryBuilder":
+        self._filters.append(("in", column, {str(v) for v in values}))
+        return self
+
+    def _matches_filters(self, row: dict) -> bool:
+        for kind, col, val in self._filters:
+            if kind == "eq" and str(row.get(col)) != str(val):
+                return False
+            if kind == "in" and str(row.get(col)) not in val:
+                return False
+        return True
 
     def _row_visible(self, row: dict) -> bool:
         if self._allowed_workspaces is None:
@@ -189,7 +201,7 @@ class FakeQueryBuilder:
             for row in rows:
                 if not self._row_visible(row):
                     continue
-                if all(str(row.get(k)) == str(v) for k, v in self._filters):
+                if self._matches_filters(row):
                     matched.append(dict(row))
             resp.data = matched
             return resp
@@ -265,7 +277,7 @@ class FakeQueryBuilder:
             for row in rows:
                 if not self._row_visible(row):
                     continue
-                if all(str(row.get(k)) == str(v) for k, v in self._filters):
+                if self._matches_filters(row):
                     row.update(self._payload)
                     updated.append(dict(row))
             resp.data = updated
@@ -275,7 +287,7 @@ class FakeQueryBuilder:
             kept = []
             deleted = []
             for row in rows:
-                if self._row_visible(row) and all(str(row.get(k)) == str(v) for k, v in self._filters):
+                if self._row_visible(row) and self._matches_filters(row):
                     deleted.append(dict(row))
                 else:
                     kept.append(row)
@@ -314,6 +326,17 @@ class FakeSupabaseStore:
         }
         self.ops: list[tuple[str, str]] = []
         self.fail_on: tuple[str, str] | None = None
+        self.storage: dict[str, bytes] = {}
+
+    def upload(self, ws: str, h: str, fn: str, raw: bytes) -> str:
+        path = f"{ws}/{h}/{fn}"
+        self.storage[path] = raw
+        return path
+
+    def download(self, path: str) -> bytes:
+        if path not in self.storage:
+            raise FileNotFoundError(f"Mock storage object not found: {path}")
+        return self.storage[path]
 
     def rls_for(self, allowed_workspaces: set[str]) -> FakeSupabaseClient:
         return FakeSupabaseClient(self, allowed_workspaces)
@@ -959,7 +982,7 @@ class TestIngestionIntegrationMockedDB:
         with (
             patch("app.api.files.rls_client", return_value=rls),
             patch("app.api.files.service_client", return_value=svc),
-            patch("app.api.files.upload_file", return_value=f"{ws_id}/hash/test-multitable.xlsx"),
+            patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
             patch(
@@ -991,6 +1014,7 @@ class TestIngestionIntegrationMockedDB:
         assert set(tables_by_sheet.keys()) == {"Orders", "Customers", "Products"}
 
         # Exactly 1 relationship persisted: Orders.customer_id -> Customers.customer_id
+        # (P2.2.2 confirms 5/5 = 100% FK value overlap and boosts 0.95 -> 0.99)
         assert len(store.tables["relationships"]) == 1
         rel = store.tables["relationships"][0]
         assert rel["workspace_id"] == ws_id
@@ -998,9 +1022,9 @@ class TestIngestionIntegrationMockedDB:
         assert rel["source_column"] == "customer_id"
         assert rel["target_table_id"] == tables_by_sheet["Customers"]["id"]
         assert rel["target_column"] == "customer_id"
-        assert rel["confidence"] == 0.95
+        assert rel["confidence"] == 0.99
         assert rel["confidence"] > 0.8
-        assert rel["detection_method"] == "name_similarity"
+        assert rel["detection_method"] == "value_overlap"
         assert rel["confirmed"] is False
 
     def test_separate_csv_uploads_detect_csv_to_csv_relationship(self):
@@ -1018,9 +1042,10 @@ class TestIngestionIntegrationMockedDB:
         with (
             patch("app.api.files.rls_client", return_value=rls),
             patch("app.api.files.service_client", return_value=svc),
-            patch("app.api.files.upload_file", side_effect=lambda ws, h, fn, raw: f"{ws}/{h}/{fn}"),
+            patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             client = _make_files_test_client(user_id=user_id, jwt="ws-jwt")
             r1 = client.post(
@@ -1044,6 +1069,7 @@ class TestIngestionIntegrationMockedDB:
         assert rel["source_column"] == "customer_id"
         assert rel["target_table_id"] == tables_by_name["customers"]["id"]
         assert rel["target_column"] == "customer_id"
+        # 2-row sample (< 3 usable observations) is inconclusive -> preserves name_similarity
         assert rel["confidence"] == 0.95
         assert rel["detection_method"] == "name_similarity"
 
@@ -1062,9 +1088,10 @@ class TestIngestionIntegrationMockedDB:
         with (
             patch("app.api.files.rls_client", return_value=rls),
             patch("app.api.files.service_client", return_value=svc),
-            patch("app.api.files.upload_file", side_effect=lambda ws, h, fn, raw: f"{ws}/{h}/{fn}"),
+            patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             client = _make_files_test_client(user_id=user_id, jwt="ws-jwt")
             r1 = client.post(
@@ -1128,9 +1155,10 @@ class TestIngestionIntegrationMockedDB:
         with (
             patch("app.api.files.rls_client", return_value=rls),
             patch("app.api.files.service_client", return_value=svc),
-            patch("app.api.files.upload_file", return_value=f"{ws_id}/hash/test-multitable.xlsx"),
+            patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
             caplog.at_level(logging.ERROR),
         ):
             client = _make_files_test_client(user_id=user_id, jwt="ws-jwt")
@@ -1150,7 +1178,10 @@ class TestIngestionIntegrationMockedDB:
         assert any("relationship detection failed" in rec.message for rec in caplog.records)
 
         # 2. Direct call to detect_and_persist_relationships NEVER swallows persistence errors
-        with patch("app.catalog.relationship_detection.rls_client", return_value=rls):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
+        ):
             with pytest.raises(RelationshipDetectionError, match="Failed to persist"):
                 detect_and_persist_relationships(ws_id, jwt="ws-jwt")
 

@@ -12,7 +12,7 @@ Upload flow (synchronous — one request/response cycle):
   5. Upload raw bytes to Supabase Storage
   6. Insert `files` row with state = READY
   7. For each sheet/table: infer schema + write catalog entry
-  8. Run name + type relationship detection once across the workspace
+  8. Run name + type + value-overlap relationship detection once across the workspace
   9. Return the file record
 
 For Excel, step 7 creates one catalog_tables row per sheet, all sharing
@@ -40,6 +40,7 @@ from uuid import UUID
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile, status
+import pandas as pd
 from pydantic import BaseModel
 
 from app.core.logging import get_logger
@@ -232,6 +233,7 @@ async def upload_file_endpoint(
     base_stem = filename.rsplit(".", 1)[0] if "." in filename else filename
     catalog_errors: list[str] = []
     created_table_ids: list[str] = []
+    preloaded_dataframes: dict[str, pd.DataFrame] = {}
     for sheet_name, df in sheets:
         try:
             columns = infer_schema(df)
@@ -249,7 +251,9 @@ async def upload_file_endpoint(
                 source_sheet=source_sheet,
             )
             if isinstance(table_row, dict) and table_row.get("id"):
-                created_table_ids.append(str(table_row["id"]))
+                tid_str = str(table_row["id"])
+                created_table_ids.append(tid_str)
+                preloaded_dataframes[tid_str] = df
             logger.info(
                 "catalog entry created file=%s sheet='%s' table='%s' rows=%d",
                 file_id, sheet_name, table_name, len(df),
@@ -272,15 +276,17 @@ async def upload_file_endpoint(
                 workspace_id=ws_id,
                 jwt=current_user.jwt,
                 new_table_ids=created_table_ids,
+                preloaded_dataframes=preloaded_dataframes,
             )
             response.headers["X-Relationship-Detection"] = "ok"
             logger.info(
-                "relationship detection complete file=%s ws=%s detected=%d inserted=%d updated=%d skipped=%d",
+                "relationship detection complete file=%s ws=%s detected=%d inserted=%d updated=%d deleted=%d skipped=%d",
                 file_id,
                 ws_id,
                 len(rel_summary.detected),
                 rel_summary.inserted,
                 rel_summary.updated,
+                rel_summary.deleted,
                 rel_summary.skipped,
             )
         except Exception as exc:

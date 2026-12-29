@@ -1,22 +1,28 @@
 """
-Name + type-based relationship detection (P2.2.1).
+Deterministic relationship detection (P2.2.1 name + type, P2.2.2 value overlap).
 
-Deterministic, rule-based detection of candidate relationships between
-catalog tables within a single workspace using column name similarity and
-datatype compatibility.
+Rule-based detection of candidate relationships between catalog tables within
+a single workspace using column name similarity, datatype compatibility, and
+value-overlap confirmation/refutation (strict Option B backlog scope).
 
 Important scope & semantic boundaries:
-  - Name and datatype similarity alone CANNOT prove foreign-key constraints,
-    referential integrity, or cardinality (1:1 vs 1:N vs N:M). Detected rows
-    are persisted as unconfirmed candidates (`confirmed = False`) with
-    `detection_method = 'name_similarity'` for later value-overlap
-    confirmation (P2.2.2) and user review (P2.2.3).
-  - Conservative precision-first design: prefers avoiding false positives
-    over aggressive fuzzy matching. Generic columns such as `id`, `name`,
+  - Name/type similarity and value overlap are heuristic signals; they CANNOT
+    prove foreign-key constraints, referential integrity, uniqueness,
+    cardinality (1:1 vs 1:N vs N:M), or join execution safety.
+  - `detect_relationships` remains a pure metadata-only detector (`confirmed = False`,
+    `detection_method = 'name_similarity'`).
+  - `detect_and_persist_relationships` evaluates ONLY candidates emitted by
+    `detect_relationships` against actual column values (no independent
+    cross-name discovery), boosting high-overlap candidates, down-weighting or
+    excluding low/near-zero overlap candidates when reliable complete target
+    evidence is available, and preserving `name_similarity` whenever value
+    evidence is inconclusive or leaves confidence unchanged.
+  - Conservative precision-first design: generic columns such as `id`, `name`,
     `date`, `status`, and `description` never produce standalone matches.
   - All database reads and writes use `rls_client(jwt)` so PostgreSQL RLS
-    policies (`ws_isolation_catalog_tables`, `ws_isolation_catalog_columns`,
-    `ws_isolation_relationships`) remain enforced end-to-end.
+    policies (`ws_isolation_files`, `ws_isolation_catalog_tables`,
+    `ws_isolation_catalog_columns`, `ws_isolation_relationships`) remain
+    enforced end-to-end.
 
 Matching rules & confidence calculation
 ---------------------------------------
@@ -83,11 +89,34 @@ Limitations:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import io
 import re
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
+import zipfile
 
+import openpyxl
+import pandas as pd
+
+from app.catalog.value_overlap import (
+    ColumnValueProfile,
+    DETECTION_METHOD_NAME_SIMILARITY,
+    DETECTION_METHOD_VALUE_OVERLAP,
+    EvaluationStatus,
+    MAX_COMPLETE_COLUMN_ROWS,
+    MAX_DISTINCT_VALUES_COMPLETE,
+    MAX_SOURCE_SAMPLE_ROWS,
+    MIN_CONFIDENCE,
+    NormalizationMode,
+    evaluate_candidate_profiles,
+    profile_series,
+    select_normalization_mode,
+    series_has_native_uuid_objects,
+)
+from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.supabase_client import rls_client
+from app.ingestion.excel_parser import _sheet_to_dataframe
+from app.ingestion.storage import fetch_file
 
 logger = get_logger(__name__)
 
@@ -95,8 +124,32 @@ logger = get_logger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-DETECTION_METHOD_NAME_SIMILARITY = "name_similarity"
-MIN_CONFIDENCE = 0.65
+# Workload & historical file loading bounds for P2.2.2 value-overlap checks.
+# Note on memory bounds:
+#   - Pre-download/pre-parse bounds (`MAX_HISTORICAL_FILES_PER_RUN`,
+#     `settings.max_file_size_mb`, `MAX_TOTAL_HISTORICAL_BYTES`) cap raw file
+#     I/O and compressed file size before parsing.
+#   - For historical CSVs, `usecols` + `nrows = MAX_COMPLETE_COLUMN_ROWS + 1`
+#     also bounds parsed DataFrame allocation.
+#   - For historical `.xlsx` files, a lightweight `zipfile` central-directory
+#     preflight enforces `MAX_EXCEL_UNCOMPRESSED_BYTES` (50 MB) and
+#     `MAX_EXCEL_ZIP_ENTRIES` (500) BEFORE `openpyxl.load_workbook`, plus
+#     `MAX_EXCEL_WORKSHEET_CELLS` prior to DataFrame row materialization.
+#     Within those caps, `openpyxl`'s Python object model still expands XML in
+#     memory until `wb.close()`; post-parse row sampling does NOT bound XML
+#     loading memory.
+MAX_CANDIDATES_EVALUATED = 200
+MAX_HISTORICAL_FILES_PER_RUN = 20
+MAX_TOTAL_HISTORICAL_BYTES = 25 * 1024 * 1024  # 25 MB cumulative raw bytes
+MAX_EXCEL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB cumulative ZIP XML cap
+MAX_EXCEL_ZIP_ENTRIES = 500
+MAX_EXCEL_WORKSHEET_CELLS = 2_000_000
+
+_AUTOMATED_DETECTION_METHODS: tuple[str, str] = (
+    DETECTION_METHOD_NAME_SIMILARITY,
+    DETECTION_METHOD_VALUE_OVERLAP,
+)
+_STORAGE_HASH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Generic non-key columns that must NEVER produce relationships.
 GENERIC_NON_KEY_NAMES: frozenset[str] = frozenset({
@@ -370,6 +423,8 @@ class TableMetadata:
     name: str
     columns: tuple[ColumnMetadata, ...]
     source_sheet: str | None = None
+    file_id: str | None = None
+    row_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -397,6 +452,7 @@ class DetectionSummary:
     skipped: int = 0
     skipped_protected: int = 0
     skipped_unchanged: int = 0
+    deleted: int = 0
 
 
 @dataclass(frozen=True)
@@ -940,8 +996,671 @@ def detect_relationships(
 
 
 # ---------------------------------------------------------------------------
-# Authenticated Supabase catalog loading & relationship persistence (RLS)
+# Pure value-overlap refinement of P2.2.1 candidates (P2.2.2 — Option B)
 # ---------------------------------------------------------------------------
+
+def _semantic_referenced_side(
+    cand: RelationshipCandidate,
+    source_table: TableMetadata,
+    target_table: TableMetadata,
+) -> str | None:
+    """Identify whether schema/entity naming designates `'target'` or `'source'` as PK.
+
+    Returns `None` when naming does not establish FK/PK roles (e.g., peer
+    tables `Invoices.customer_id <-> Orders.customer_id` whose canonical
+    direction came only from lexicographical table-ID tie-breaking).
+    """
+    parsed_src = _parse_key_column(cand.source_column)
+    parsed_tgt = _parse_key_column(cand.target_column)
+    if parsed_src is None or parsed_tgt is None:
+        return None
+
+    if parsed_tgt.is_bare_generic_key and not parsed_src.is_bare_generic_key:
+        return "target"
+    if parsed_src.is_bare_generic_key and not parsed_tgt.is_bare_generic_key:
+        return "source"
+
+    if parsed_tgt.is_natural_key and not parsed_src.is_natural_key:
+        return "target"
+    if parsed_src.is_natural_key and not parsed_tgt.is_natural_key:
+        return "source"
+
+    shared_entity = parsed_src.canonical_entity or parsed_tgt.canonical_entity
+    if shared_entity is None:
+        return None
+
+    src_entities = _table_entity_names(source_table)
+    tgt_entities = _table_entity_names(target_table)
+    src_is_entity = shared_entity in src_entities
+    tgt_is_entity = shared_entity in tgt_entities
+
+    if tgt_is_entity and not src_is_entity:
+        return "target"
+    if src_is_entity and not tgt_is_entity:
+        return "source"
+    return None
+
+
+def refine_candidates_with_value_overlap(
+    tables: Sequence[TableMetadata],
+    candidates: Sequence[RelationshipCandidate],
+    table_dataframes: Mapping[str, pd.DataFrame],
+    *,
+    known_truncated_tables: frozenset[str] = frozenset(),
+    max_candidates_evaluated: int = MAX_CANDIDATES_EVALUATED,
+    max_complete_rows: int = MAX_COMPLETE_COLUMN_ROWS,
+    max_distinct_complete: int = MAX_DISTINCT_VALUES_COMPLETE,
+    max_source_sample_rows: int = MAX_SOURCE_SAMPLE_ROWS,
+) -> tuple[list[RelationshipCandidate], frozenset[frozenset[tuple[str, str]]]]:
+    """Refine P2.2.1 candidates using actual column values (pure, no I/O).
+
+    Evaluates ONLY candidates already emitted by `detect_relationships`.
+    Never discovers cross-name candidates outside `candidates`.
+
+    Returns:
+        `(refined_candidates, refuted_pair_keys)` where `refuted_pair_keys`
+        contains unordered endpoint keys ONLY for candidates explicitly
+        refuted by reliable value evidence (never for missing DataFrames,
+        resource caps, or inconclusive samples).
+    """
+    if not candidates:
+        return [], frozenset()
+
+    tables_by_id: dict[str, TableMetadata] = {str(t.id): t for t in tables}
+    cols_by_table_and_name: dict[tuple[str, str], ColumnMetadata] = {}
+    for tbl in tables:
+        tid = str(tbl.id)
+        for col in tbl.columns:
+            cols_by_table_and_name[(tid, col.name)] = col
+
+    profile_cache: dict[tuple[str, str, NormalizationMode], ColumnValueProfile] = {}
+
+    def _get_profile(
+        tid: str,
+        col_name: str,
+        mode: NormalizationMode,
+    ) -> ColumnValueProfile | None:
+        cache_key = (tid, col_name, mode)
+        cached = profile_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        df = table_dataframes.get(tid)
+        if df is None or col_name not in df.columns:
+            return None
+        series = df[col_name]
+        # Defensive check against duplicate column headers returning a DataFrame.
+        if not isinstance(series, pd.Series):
+            return None
+        prof = profile_series(
+            series,
+            mode,
+            known_row_overflow=(tid in known_truncated_tables),
+            max_complete_rows=max_complete_rows,
+            max_distinct_complete=max_distinct_complete,
+            max_source_sample_rows=max_source_sample_rows,
+        )
+        profile_cache[cache_key] = prof
+        return prof
+
+    refined: list[RelationshipCandidate] = []
+    refuted_pairs: set[frozenset[tuple[str, str]]] = set()
+
+    for idx, cand in enumerate(candidates):
+        if idx >= max_candidates_evaluated:
+            # Workload limit reached -> inconclusive; preserve original candidate.
+            refined.append(cand)
+            continue
+
+        src_tid = str(cand.source_table_id)
+        tgt_tid = str(cand.target_table_id)
+        src_tbl = tables_by_id.get(src_tid)
+        tgt_tbl = tables_by_id.get(tgt_tid)
+        src_col_meta = cols_by_table_and_name.get((src_tid, cand.source_column))
+        tgt_col_meta = cols_by_table_and_name.get((tgt_tid, cand.target_column))
+
+        if (
+            src_tbl is None
+            or tgt_tbl is None
+            or src_col_meta is None
+            or tgt_col_meta is None
+        ):
+            refined.append(cand)
+            continue
+
+        src_df = table_dataframes.get(src_tid)
+        tgt_df = table_dataframes.get(tgt_tid)
+        if (
+            src_df is None
+            or tgt_df is None
+            or cand.source_column not in src_df.columns
+            or cand.target_column not in tgt_df.columns
+        ):
+            refined.append(cand)
+            continue
+
+        src_series = src_df[cand.source_column]
+        tgt_series = tgt_df[cand.target_column]
+        if not isinstance(src_series, pd.Series) or not isinstance(tgt_series, pd.Series):
+            refined.append(cand)
+            continue
+
+        fam_src = normalize_type_family(src_col_meta.data_type)
+        fam_tgt = normalize_type_family(tgt_col_meta.data_type)
+        has_native_uuid = (
+            ("uuid" in (fam_src, fam_tgt))
+            and (
+                series_has_native_uuid_objects(src_series)
+                or series_has_native_uuid_objects(tgt_series)
+            )
+        )
+        mode = select_normalization_mode(
+            fam_src,
+            fam_tgt,
+            has_native_uuid=has_native_uuid,
+        )
+        if mode is None:
+            refined.append(cand)
+            continue
+
+        profile_src = _get_profile(src_tid, cand.source_column, mode)
+        profile_tgt = _get_profile(tgt_tid, cand.target_column, mode)
+        if profile_src is None or profile_tgt is None:
+            refined.append(cand)
+            continue
+
+        semantic_side = _semantic_referenced_side(cand, src_tbl, tgt_tbl)
+        evaluation = evaluate_candidate_profiles(
+            cand.confidence,
+            profile_src,
+            profile_tgt,
+            semantic_referenced_side=semantic_side,
+        )
+
+        if evaluation.status is EvaluationStatus.REFUTED:
+            refuted_pairs.add(
+                _unordered_pair_key(
+                    cand.source_table_id,
+                    cand.source_column,
+                    cand.target_table_id,
+                    cand.target_column,
+                )
+            )
+            continue
+
+        if (
+            evaluation.status
+            in (EvaluationStatus.CONFIRMED_BOOSTED, EvaluationStatus.DOWNWEIGHTED_KEPT)
+            and evaluation.confidence is not None
+            and evaluation.detection_method is not None
+        ):
+            refined.append(
+                RelationshipCandidate(
+                    workspace_id=cand.workspace_id,
+                    source_table_id=cand.source_table_id,
+                    source_column=cand.source_column,
+                    target_table_id=cand.target_table_id,
+                    target_column=cand.target_column,
+                    confidence=evaluation.confidence,
+                    detection_method=evaluation.detection_method,
+                    rule=cand.rule,
+                )
+            )
+            continue
+
+        # CONFIRMED_UNCHANGED or INCONCLUSIVE -> preserve original confidence & method.
+        refined.append(cand)
+
+    refined.sort(
+        key=lambda c: (
+            -c.confidence,
+            c.source_table_id,
+            c.source_column,
+            c.target_table_id,
+            c.target_column,
+        )
+    )
+    return refined, frozenset(refuted_pairs)
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Supabase catalog/file loading & relationship persistence (RLS)
+# ---------------------------------------------------------------------------
+
+def _validate_workspace_storage_path(
+    workspace_id: str,
+    storage_path: str | None,
+    *,
+    expected_content_hash: str | None,
+    expected_filename: str | None,
+) -> str:
+    """Verify `storage_path` matches `{workspace_id}/{content_hash}/{filename}`.
+
+    Fails closed on missing, malformed, or mismatched `content_hash`,
+    `filename`, or `workspace_id` metadata before `fetch_file` is invoked.
+    """
+    ws_id = str(workspace_id)
+    if (
+        not isinstance(expected_content_hash, str)
+        or not expected_content_hash
+        or not _STORAGE_HASH_SEGMENT_RE.fullmatch(expected_content_hash)
+    ):
+        raise RelationshipDetectionError(
+            f"Missing or malformed file content_hash metadata for workspace {ws_id}."
+        )
+
+    if (
+        not isinstance(expected_filename, str)
+        or not expected_filename
+        or "\x00" in expected_filename
+        or "/" in expected_filename
+        or "\\" in expected_filename
+        or expected_filename in (".", "..")
+    ):
+        raise RelationshipDetectionError(
+            f"Missing or malformed file filename metadata for workspace {ws_id}."
+        )
+
+    if (
+        not isinstance(storage_path, str)
+        or not storage_path
+        or "\x00" in storage_path
+        or "\\" in storage_path
+        or storage_path.startswith("/")
+    ):
+        raise RelationshipDetectionError(
+            f"Invalid storage path metadata for workspace {ws_id}."
+        )
+
+    expected_path = f"{ws_id}/{expected_content_hash}/{expected_filename}"
+    if storage_path != expected_path:
+        raise RelationshipDetectionError(
+            f"Unauthorized or mismatched storage path for workspace {ws_id}."
+        )
+
+    return storage_path
+
+
+def _preflight_excel_zip(
+    raw_bytes: bytes,
+    *,
+    max_uncompressed_bytes: int = MAX_EXCEL_UNCOMPRESSED_BYTES,
+    max_entries: int = MAX_EXCEL_ZIP_ENTRIES,
+) -> tuple[bool, str | None]:
+    """Inspect `.xlsx` ZIP central-directory metadata before `openpyxl.load_workbook`.
+
+    Prevents obvious XML/ZIP-bomb decompression blowups without introducing new
+    dependencies. Note that ZIP header sizes are declared metadata; actual
+    `openpyxl` Python object memory within the cap remains larger than raw XML.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                return False, "zip_entry_count_exceeded"
+            total_uncompressed = 0
+            for info in infos:
+                if info.file_size < 0:
+                    return False, "invalid_zip_entry_size"
+                total_uncompressed += info.file_size
+                if total_uncompressed > max_uncompressed_bytes:
+                    return False, "zip_uncompressed_size_exceeded"
+    except zipfile.BadZipFile:
+        return False, "invalid_zip_archive"
+    except Exception:
+        return False, "zip_preflight_failed"
+    return True, None
+
+
+def _parse_bounded_csv_columns(
+    raw_bytes: bytes,
+    needed_columns: set[str],
+    *,
+    max_complete_rows: int,
+) -> tuple[pd.DataFrame | None, bool]:
+    """Parse only `needed_columns` from CSV bytes up to `max_complete_rows + 1` rows.
+
+    Returns `(dataframe, was_row_truncated)`. Returns `(None, False)` on
+    format mismatch or missing columns without raising raw cell values.
+    """
+    if raw_bytes[:4] == b"PK\x03\x04":
+        # Guard against binary .xlsx bytes lacking source_sheet metadata.
+        return None, False
+
+    text: str | None = None
+    for encoding in ("utf-8", "latin-1"):
+        try:
+            text = raw_bytes.decode(encoding)
+            break
+        except (UnicodeDecodeError, ValueError):
+            continue
+    if text is None:
+        return None, False
+
+    header_df = pd.read_csv(io.StringIO(text), nrows=0)
+    raw_headers = list(header_df.columns)
+    if not raw_headers:
+        return None, False
+
+    selected_indices: list[int] = []
+    seen_stripped: set[str] = set()
+    for col_idx, raw_col in enumerate(raw_headers):
+        stripped = str(raw_col).strip()
+        if stripped in needed_columns and stripped not in seen_stripped:
+            selected_indices.append(col_idx)
+            seen_stripped.add(stripped)
+
+    if not selected_indices:
+        return None, False
+
+    df = pd.read_csv(
+        io.StringIO(text),
+        usecols=selected_indices,
+        nrows=max_complete_rows + 1,
+    )
+    df.columns = [str(c).strip() for c in df.columns]
+
+    if len(df) > max_complete_rows:
+        return df.iloc[:max_complete_rows].copy(), True
+    return df, False
+
+
+def _load_candidate_table_dataframes(
+    workspace_id: str,
+    jwt: str,
+    tables: Sequence[TableMetadata],
+    candidates: Sequence[RelationshipCandidate],
+    *,
+    preloaded_dataframes: Mapping[str, pd.DataFrame] | None = None,
+    max_candidates_evaluated: int = MAX_CANDIDATES_EVALUATED,
+    max_historical_files: int = MAX_HISTORICAL_FILES_PER_RUN,
+    max_single_file_bytes: int | None = None,
+    max_total_bytes: int = MAX_TOTAL_HISTORICAL_BYTES,
+    max_complete_rows: int = MAX_COMPLETE_COLUMN_ROWS,
+    max_excel_uncompressed_bytes: int = MAX_EXCEL_UNCOMPRESSED_BYTES,
+    max_excel_zip_entries: int = MAX_EXCEL_ZIP_ENTRIES,
+    max_excel_cells: int = MAX_EXCEL_WORKSHEET_CELLS,
+) -> tuple[dict[str, pd.DataFrame], frozenset[str]]:
+    """Load DataFrames needed to evaluate P2.2.1 candidates within resource limits.
+
+    Guarantees:
+      - Reuses `preloaded_dataframes` only for authorized tables in `workspace_id`.
+      - Queries `files` via `rls_client(jwt)` and validates both `workspace_id`
+        and `{workspace_id}/{content_hash}/{filename}` storage path convention
+        before calling `fetch_file`.
+      - Downloads each historical `file_id` at most once and opens each `.xlsx`
+        workbook at most once, reading exact `catalog_tables.source_sheet` names.
+      - Never logs raw cell values or sensitive parser exception text.
+      - Missing historical files, unavailable storage blobs, parser errors, or
+        exceeded resource caps leave affected tables unloaded (`inconclusive`),
+        whereas authorization/path violations or database query failures raise
+        `RelationshipDetectionError`.
+    """
+    ws_id = str(workspace_id)
+    evaluated = candidates[:max_candidates_evaluated]
+    if not evaluated:
+        return {}, frozenset()
+
+    authorized_tables: dict[str, TableMetadata] = {
+        str(t.id): t for t in tables if str(t.workspace_id) == ws_id
+    }
+
+    needed_cols_by_table: dict[str, set[str]] = {}
+    for cand in evaluated:
+        src_tid = str(cand.source_table_id)
+        tgt_tid = str(cand.target_table_id)
+        if src_tid in authorized_tables:
+            needed_cols_by_table.setdefault(src_tid, set()).add(cand.source_column)
+        if tgt_tid in authorized_tables:
+            needed_cols_by_table.setdefault(tgt_tid, set()).add(cand.target_column)
+
+    loaded_dfs: dict[str, pd.DataFrame] = {}
+    truncated_tables: set[str] = set()
+
+    if preloaded_dataframes:
+        for tid, df in preloaded_dataframes.items():
+            tid_str = str(tid)
+            if tid_str in authorized_tables and tid_str in needed_cols_by_table and isinstance(df, pd.DataFrame):
+                loaded_dfs[tid_str] = df
+
+    tables_to_fetch = [
+        authorized_tables[tid]
+        for tid in sorted(needed_cols_by_table.keys())
+        if tid not in loaded_dfs
+    ]
+    if not tables_to_fetch:
+        return loaded_dfs, frozenset(truncated_tables)
+
+    tables_by_file: dict[str, list[TableMetadata]] = {}
+    for tbl in tables_to_fetch:
+        if tbl.file_id:
+            tables_by_file.setdefault(str(tbl.file_id), []).append(tbl)
+
+    if not tables_by_file:
+        return loaded_dfs, frozenset(truncated_tables)
+
+    try:
+        files_resp = (
+            rls_client(jwt)
+            .table("files")
+            .select("id, workspace_id, filename, content_hash, storage_path, size_bytes, state")
+            .eq("workspace_id", ws_id)
+            .execute()
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to load files metadata for ws=%s err_type=%s",
+            ws_id, type(exc).__name__,
+        )
+        raise RelationshipDetectionError(
+            f"Failed to load files metadata for workspace {ws_id}."
+        ) from exc
+
+    needed_file_ids = set(tables_by_file.keys())
+    files_by_id: dict[str, dict] = {}
+    for row in files_resp.data or []:
+        fid = str(row.get("id", ""))
+        if fid not in needed_file_ids:
+            continue
+        if str(row.get("workspace_id")) != ws_id:
+            raise RelationshipDetectionError(
+                f"Cross-workspace file record rejected for workspace {ws_id}."
+            )
+        _validate_workspace_storage_path(
+            ws_id,
+            row.get("storage_path"),
+            expected_content_hash=row.get("content_hash"),
+            expected_filename=row.get("filename"),
+        )
+        files_by_id[fid] = row
+
+    single_file_cap = (
+        max_single_file_bytes
+        if max_single_file_bytes is not None
+        else settings.max_file_size_mb * 1024 * 1024
+    )
+    files_downloaded = 0
+    total_bytes_loaded = 0
+
+    for fid in sorted(tables_by_file.keys()):
+        file_row = files_by_id.get(fid)
+        if file_row is None:
+            logger.info(
+                "No files record available for file=%s ws=%s; leaving candidate overlap inconclusive.",
+                fid, ws_id,
+            )
+            continue
+
+        file_state = file_row.get("state")
+        if str(file_state) != "READY":
+            logger.warning(
+                "Skipping non-READY or missing-state file=%s ws=%s state=%s during overlap evaluation.",
+                fid, ws_id, file_state,
+            )
+            continue
+
+        if files_downloaded >= max_historical_files:
+            logger.warning(
+                "Historical file count cap (%d) reached for ws=%s; remaining candidates stay inconclusive.",
+                max_historical_files, ws_id,
+            )
+            break
+
+        declared_size = file_row.get("size_bytes")
+        if declared_size is not None:
+            try:
+                declared_int = int(declared_size)
+            except (TypeError, ValueError):
+                declared_int = -1
+            if declared_int > single_file_cap:
+                logger.warning(
+                    "Skipping oversized historical file=%s ws=%s size_bytes=%d cap=%d.",
+                    fid, ws_id, declared_int, single_file_cap,
+                )
+                continue
+            if declared_int > 0 and (total_bytes_loaded + declared_int) > max_total_bytes:
+                logger.warning(
+                    "Skipping historical file=%s ws=%s due to cumulative byte cap (%d).",
+                    fid, ws_id, max_total_bytes,
+                )
+                continue
+
+        storage_path = str(file_row["storage_path"])
+        try:
+            raw_bytes = fetch_file(storage_path)
+        except Exception as exc:
+            logger.warning(
+                "Could not fetch historical file=%s ws=%s err_type=%s; preserving inconclusive status.",
+                fid, ws_id, type(exc).__name__,
+            )
+            continue
+
+        actual_size = len(raw_bytes)
+        if (
+            actual_size == 0
+            or actual_size > single_file_cap
+            or (total_bytes_loaded + actual_size) > max_total_bytes
+        ):
+            logger.warning(
+                "Skipping downloaded historical file=%s ws=%s bytes=%d due to byte bounds.",
+                fid, ws_id, actual_size,
+            )
+            continue
+
+        files_downloaded += 1
+        total_bytes_loaded += actual_size
+
+        file_tables = tables_by_file[fid]
+        csv_tables = [t for t in file_tables if t.source_sheet is None]
+        excel_tables = [t for t in file_tables if t.source_sheet is not None]
+
+        # 1. CSV tables (`source_sheet is None`)
+        if csv_tables:
+            union_csv_cols: set[str] = set()
+            for tbl in csv_tables:
+                union_csv_cols.update(needed_cols_by_table.get(str(tbl.id), set()))
+            try:
+                df_csv, was_truncated = _parse_bounded_csv_columns(
+                    raw_bytes,
+                    union_csv_cols,
+                    max_complete_rows=max_complete_rows,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "CSV parse failed during overlap check file=%s ws=%s err_type=%s.",
+                    fid, ws_id, type(exc).__name__,
+                )
+                df_csv, was_truncated = None, False
+
+            if df_csv is not None:
+                for tbl in csv_tables:
+                    tid = str(tbl.id)
+                    loaded_dfs[tid] = df_csv
+                    if was_truncated:
+                        truncated_tables.add(tid)
+
+        # 2. Excel tables (`source_sheet` holds exact original worksheet name)
+        if excel_tables:
+            zip_ok, zip_reason = _preflight_excel_zip(
+                raw_bytes,
+                max_uncompressed_bytes=max_excel_uncompressed_bytes,
+                max_entries=max_excel_zip_entries,
+            )
+            if not zip_ok:
+                logger.warning(
+                    "Excel ZIP preflight skipped file=%s ws=%s reason=%s; candidates stay inconclusive.",
+                    fid, ws_id, zip_reason,
+                )
+                wb = None
+            else:
+                try:
+                    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Excel open failed during overlap check file=%s ws=%s err_type=%s.",
+                        fid, ws_id, type(exc).__name__,
+                    )
+                    wb = None
+
+            if wb is not None:
+                try:
+                    parsed_sheets: dict[str, pd.DataFrame | None] = {}
+                    for tbl in excel_tables:
+                        tid = str(tbl.id)
+                        sheet_name = tbl.source_sheet
+                        if not sheet_name or sheet_name not in wb.sheetnames:
+                            logger.warning(
+                                "Exact source_sheet missing in workbook file=%s table=%s ws=%s.",
+                                fid, tid, ws_id,
+                            )
+                            continue
+                        if tbl.row_count is not None and int(tbl.row_count) > max_complete_rows:
+                            logger.warning(
+                                "Skipping Excel table=%s ws=%s exceeding max_complete_rows (%d).",
+                                tid, ws_id, max_complete_rows,
+                            )
+                            continue
+
+                        if sheet_name not in parsed_sheets:
+                            ws = wb[sheet_name]
+                            if ws.sheet_state != "visible":
+                                parsed_sheets[sheet_name] = None
+                            elif (ws.max_row or 0) * (ws.max_column or 0) > max_excel_cells:
+                                logger.warning(
+                                    "Skipping Excel sheet in file=%s table=%s ws=%s exceeding cell cap (%d).",
+                                    fid, tid, ws_id, max_excel_cells,
+                                )
+                                parsed_sheets[sheet_name] = None
+                            else:
+                                try:
+                                    parsed_sheets[sheet_name] = _sheet_to_dataframe(ws, sheet_name)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Excel sheet parse failed file=%s table=%s ws=%s err_type=%s.",
+                                        fid, tid, ws_id, type(exc).__name__,
+                                    )
+                                    parsed_sheets[sheet_name] = None
+
+                        sheet_df = parsed_sheets.get(sheet_name)
+                        if sheet_df is None:
+                            continue
+                        if len(sheet_df) > max_complete_rows:
+                            truncated_tables.add(tid)
+                            keep_cols = [
+                                c for c in sheet_df.columns
+                                if c in needed_cols_by_table.get(tid, set())
+                            ]
+                            loaded_dfs[tid] = sheet_df.iloc[:max_complete_rows][keep_cols].copy()
+                        else:
+                            keep_cols = [
+                                c for c in sheet_df.columns
+                                if c in needed_cols_by_table.get(tid, set())
+                            ]
+                            loaded_dfs[tid] = sheet_df[keep_cols].copy()
+                finally:
+                    wb.close()
+
+    return loaded_dfs, frozenset(truncated_tables)
+
 
 def load_workspace_catalog(workspace_id: str, jwt: str) -> list[TableMetadata]:
     """Load all catalog tables and columns for a workspace via `rls_client`.
@@ -958,7 +1677,7 @@ def load_workspace_catalog(workspace_id: str, jwt: str) -> list[TableMetadata]:
         tables_resp = (
             client
             .table("catalog_tables")
-            .select("id, workspace_id, file_id, name, source_sheet")
+            .select("id, workspace_id, file_id, name, row_count, source_sheet")
             .eq("workspace_id", ws_id)
             .execute()
         )
@@ -980,6 +1699,8 @@ def load_workspace_catalog(workspace_id: str, jwt: str) -> list[TableMetadata]:
                 name=str(row["name"]),
                 columns=(),
                 source_sheet=row.get("source_sheet"),
+                file_id=str(row["file_id"]) if row.get("file_id") is not None else None,
+                row_count=int(row["row_count"]) if row.get("row_count") is not None else None,
             )
             for row in table_rows
         ]
@@ -1018,6 +1739,8 @@ def load_workspace_catalog(workspace_id: str, jwt: str) -> list[TableMetadata]:
             name=str(row["name"]),
             columns=tuple(cols_by_table.get(str(row["id"]), [])),
             source_sheet=row.get("source_sheet"),
+            file_id=str(row["file_id"]) if row.get("file_id") is not None else None,
+            row_count=int(row["row_count"]) if row.get("row_count") is not None else None,
         )
         for row in table_rows
     ]
@@ -1029,6 +1752,7 @@ def persist_relationships(
     jwt: str,
     *,
     authorized_table_ids: frozenset[str] | None = None,
+    refuted_pairs: Iterable[frozenset[tuple[str, str]]] | None = None,
 ) -> DetectionSummary:
     """Idempotently persist candidate relationships via `rls_client`.
 
@@ -1037,16 +1761,28 @@ def persist_relationships(
       - Both `source_table_id` and `target_table_id` must belong to
         `workspace_id` and be distinct (no self-table or cross-workspace rows).
       - Duplicate and mirrored pairs are prevented via unordered endpoint keys.
-      - Existing rows with `confirmed = True` or a different
-        `detection_method` (e.g. `'manual'` or `'value_overlap'`) are never
-        overwritten or mirrored.
-      - Repeated detection with unchanged confidence performs zero writes.
+      - Existing rows with `confirmed = True` or non-automated
+        `detection_method` (e.g. `'manual'`) are never overwritten, mirrored,
+        or deleted.
+      - Existing `'value_overlap'` rows are never overwritten by weaker/
+        inconclusive `'name_similarity'` candidates; eligible unconfirmed
+        `'name_similarity'` rows are upgraded in place when `'value_overlap'`
+        changes confidence.
+      - Stale unconfirmed automated rows are deleted ONLY when explicitly
+        present in `refuted_pairs` (reliable value refutation).
+      - Every `UPDATE` and `DELETE` includes database-side filters on `id`,
+        `workspace_id`, `confirmed = False`, and eligible automated
+        `detection_method` values to guard against concurrent confirmations.
+      - Repeated detection with unchanged state performs zero writes.
 
     Raises:
         RelationshipDetectionError: on validation or database persistence error.
     """
     ws_id = str(workspace_id)
-    if not candidates:
+    refuted_set: frozenset[frozenset[tuple[str, str]]] = (
+        frozenset(refuted_pairs) if refuted_pairs is not None else frozenset()
+    )
+    if not candidates and not refuted_set:
         return DetectionSummary(workspace_id=ws_id, detected=())
 
     # Validate every candidate before touching the database.
@@ -1072,6 +1808,27 @@ def persist_relationships(
             raise RelationshipDetectionError(
                 f"Confidence out of [0, 1] bounds: {cand.confidence}"
             )
+        if cand.detection_method not in _AUTOMATED_DETECTION_METHODS:
+            raise RelationshipDetectionError(
+                f"Unsupported automated detection_method: {cand.detection_method}"
+            )
+
+    # Validate every refuted pair against workspace allowlist and self-table rules.
+    for pair_key in refuted_set:
+        endpoints = list(pair_key)
+        if len(endpoints) != 2:
+            raise RelationshipDetectionError("Invalid refuted relationship pair key.")
+        (tid_a, _col_a), (tid_b, _col_b) = endpoints[0], endpoints[1]
+        if str(tid_a) == str(tid_b):
+            raise RelationshipDetectionError(
+                f"Self-table relationship rejected in refuted_pairs for table {tid_a}"
+            )
+        if authorized_table_ids is not None:
+            if str(tid_a) not in authorized_table_ids or str(tid_b) not in authorized_table_ids:
+                raise RelationshipDetectionError(
+                    "Refusing to delete relationship referencing a table outside "
+                    f"workspace {ws_id}."
+                )
 
     try:
         client = rls_client(jwt)
@@ -1104,7 +1861,9 @@ def persist_relationships(
         existing_by_pair[key] = row
 
     rows_to_insert: list[dict] = []
-    rows_to_update: list[tuple[str, float]] = []
+    # (rel_id, new_confidence, new_detection_method)
+    rows_to_update: list[tuple[str, float, str]] = []
+    rows_to_delete: list[str] = []
     seen_in_batch: set[frozenset[tuple[str, str]]] = set()
     skipped_protected = 0
     skipped_unchanged = 0
@@ -1124,17 +1883,33 @@ def persist_relationships(
         existing = existing_by_pair.get(pair_key)
         if existing is not None:
             is_confirmed = bool(existing.get("confirmed", False))
-            method = str(existing.get("detection_method", ""))
-            if is_confirmed or method != DETECTION_METHOD_NAME_SIMILARITY:
+            existing_method = str(existing.get("detection_method", ""))
+
+            # Never overwrite confirmed or manual/non-automated rows.
+            if is_confirmed or existing_method not in _AUTOMATED_DETECTION_METHODS:
+                skipped_protected += 1
+                continue
+
+            # Never overwrite stronger existing value_overlap evidence with
+            # inconclusive or unchanged name_similarity evidence.
+            if (
+                cand.detection_method == DETECTION_METHOD_NAME_SIMILARITY
+                and existing_method == DETECTION_METHOD_VALUE_OVERLAP
+            ):
                 skipped_protected += 1
                 continue
 
             existing_conf = float(existing.get("confidence", -1.0))
-            if abs(existing_conf - cand.confidence) < 1e-6:
+            if (
+                existing_method == cand.detection_method
+                and abs(existing_conf - cand.confidence) < 1e-6
+            ):
                 skipped_unchanged += 1
                 continue
 
-            rows_to_update.append((str(existing["id"]), cand.confidence))
+            rows_to_update.append(
+                (str(existing["id"]), cand.confidence, cand.detection_method)
+            )
             continue
 
         rows_to_insert.append({
@@ -1144,16 +1919,37 @@ def persist_relationships(
             "target_table_id": str(cand.target_table_id),
             "target_column": cand.target_column,
             "confidence": cand.confidence,
-            "detection_method": DETECTION_METHOD_NAME_SIMILARITY,
+            "detection_method": cand.detection_method,
             "confirmed": False,
         })
 
+    # Queue deletion ONLY for stale unconfirmed automated rows explicitly refuted.
+    for pair_key in sorted(
+        refuted_set,
+        key=lambda pk: tuple(sorted(pk)),
+    ):
+        if pair_key in seen_in_batch:
+            continue
+        existing = existing_by_pair.get(pair_key)
+        if existing is None:
+            continue
+        is_confirmed = bool(existing.get("confirmed", False))
+        existing_method = str(existing.get("detection_method", ""))
+        if is_confirmed or existing_method not in _AUTOMATED_DETECTION_METHODS:
+            skipped_protected += 1
+            continue
+        rows_to_delete.append(str(existing["id"]))
+
+    actual_inserted = 0
     if rows_to_insert:
         try:
-            client.table("relationships").insert(rows_to_insert).execute()
+            ins_resp = client.table("relationships").insert(rows_to_insert).execute()
+            actual_inserted = (
+                len(ins_resp.data) if isinstance(ins_resp.data, list) else len(rows_to_insert)
+            )
             logger.info(
-                "Inserted %d name_similarity relationship(s) for ws=%s",
-                len(rows_to_insert), ws_id,
+                "Inserted %d relationship(s) for ws=%s",
+                actual_inserted, ws_id,
             )
         except Exception as exc:
             logger.error(
@@ -1164,16 +1960,30 @@ def persist_relationships(
                 f"Failed to persist detected relationships for workspace {ws_id}: {exc}"
             ) from exc
 
-    for rel_id, new_confidence in rows_to_update:
+    actual_updated = 0
+    for rel_id, new_confidence, new_method in rows_to_update:
         try:
-            (
+            query = (
                 client
                 .table("relationships")
-                .update({"confidence": new_confidence})
+                .update({
+                    "confidence": new_confidence,
+                    "detection_method": new_method,
+                })
                 .eq("id", rel_id)
                 .eq("workspace_id", ws_id)
-                .execute()
+                .eq("confirmed", False)
             )
+            if new_method == DETECTION_METHOD_VALUE_OVERLAP:
+                query = query.in_("detection_method", list(_AUTOMATED_DETECTION_METHODS))
+            else:
+                query = query.eq("detection_method", DETECTION_METHOD_NAME_SIMILARITY)
+            upd_resp = query.execute()
+            if upd_resp.data:
+                actual_updated += 1
+            else:
+                # Protected by DB-side filter against concurrent confirmation/manual edit.
+                skipped_protected += 1
         except Exception as exc:
             logger.error(
                 "Failed to update relationship id=%s ws=%s: %s",
@@ -1183,20 +1993,53 @@ def persist_relationships(
                 f"Failed to update relationship {rel_id} for workspace {ws_id}: {exc}"
             ) from exc
 
-    if rows_to_update:
+    if actual_updated:
         logger.info(
-            "Updated %d name_similarity relationship(s) for ws=%s",
-            len(rows_to_update), ws_id,
+            "Updated %d relationship(s) for ws=%s",
+            actual_updated, ws_id,
+        )
+
+    actual_deleted = 0
+    for rel_id in rows_to_delete:
+        try:
+            del_resp = (
+                client
+                .table("relationships")
+                .delete()
+                .eq("id", rel_id)
+                .eq("workspace_id", ws_id)
+                .eq("confirmed", False)
+                .in_("detection_method", list(_AUTOMATED_DETECTION_METHODS))
+                .execute()
+            )
+            if del_resp.data:
+                actual_deleted += 1
+            else:
+                skipped_protected += 1
+        except Exception as exc:
+            logger.error(
+                "Failed to delete refuted relationship id=%s ws=%s: %s",
+                rel_id, ws_id, exc,
+            )
+            raise RelationshipDetectionError(
+                f"Failed to delete refuted relationship {rel_id} for workspace {ws_id}: {exc}"
+            ) from exc
+
+    if actual_deleted:
+        logger.info(
+            "Deleted %d refuted unconfirmed relationship(s) for ws=%s",
+            actual_deleted, ws_id,
         )
 
     return DetectionSummary(
         workspace_id=ws_id,
         detected=tuple(candidates),
-        inserted=len(rows_to_insert),
-        updated=len(rows_to_update),
+        inserted=actual_inserted,
+        updated=actual_updated,
         skipped=skipped_protected + skipped_unchanged,
         skipped_protected=skipped_protected,
         skipped_unchanged=skipped_unchanged,
+        deleted=actual_deleted,
     )
 
 
@@ -1205,15 +2048,17 @@ def detect_and_persist_relationships(
     jwt: str,
     *,
     new_table_ids: Iterable[str] | None = None,
+    preloaded_dataframes: Mapping[str, pd.DataFrame] | None = None,
 ) -> DetectionSummary:
     """End-to-end workspace relationship detection and persistence (RLS-enforced).
 
     Loads catalog tables/columns for `workspace_id` using `rls_client(jwt)`,
-    runs deterministic name+type detection, and idempotently persists candidate
-    relationships into the `relationships` table.
+    runs deterministic P2.2.1 name+type detection, refines only those candidates
+    with P2.2.2 value-overlap verification (reusing `preloaded_dataframes` and
+    bounded RLS-verified historical files), and idempotently persists results.
 
-    Never swallows errors: any catalog read or persistence error raises
-    `RelationshipDetectionError`.
+    Never swallows catalog, authorization, or persistence errors: any such
+    failure raises `RelationshipDetectionError`.
     """
     ws_id = str(workspace_id)
     tables = load_workspace_catalog(ws_id, jwt)
@@ -1225,14 +2070,31 @@ def detect_and_persist_relationships(
         return DetectionSummary(workspace_id=ws_id, detected=())
 
     authorized_ids = frozenset(t.id for t in tables)
-    candidates = detect_relationships(
+    name_candidates = detect_relationships(
         tables,
         workspace_id=ws_id,
         new_table_ids=new_table_ids,
     )
+    if not name_candidates:
+        return DetectionSummary(workspace_id=ws_id, detected=())
+
+    table_dfs, truncated_tables = _load_candidate_table_dataframes(
+        ws_id,
+        jwt,
+        tables,
+        name_candidates,
+        preloaded_dataframes=preloaded_dataframes,
+    )
+    refined_candidates, refuted_pairs = refine_candidates_with_value_overlap(
+        tables,
+        name_candidates,
+        table_dfs,
+        known_truncated_tables=truncated_tables,
+    )
     return persist_relationships(
         ws_id,
-        candidates,
+        refined_candidates,
         jwt,
         authorized_table_ids=authorized_ids,
+        refuted_pairs=refuted_pairs,
     )
