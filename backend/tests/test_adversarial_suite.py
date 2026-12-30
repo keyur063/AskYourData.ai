@@ -291,7 +291,8 @@ class TestAdversarialCase6DatasetPromptInjection:
 
         captured_messages: list[list[dict[str, str]]] = []
 
-        def _fake_groq(*, user_id, purpose, messages, output_schema=None):
+        def _fake_groq(*, user_id, purpose, messages, output_schema=None, workspace_id=None):
+            assert workspace_id == ws_a
             captured_messages.append(messages)
             return {
                 "ir_version": "1.2",
@@ -662,7 +663,8 @@ class TestAdversarialCase8CrossWorkspaceJoinIsolation:
 
         captured_prompts: list[str] = []
 
-        def _compromised_planner(*, user_id, purpose, messages, output_schema=None):
+        def _compromised_planner(*, user_id, purpose, messages, output_schema=None, workspace_id=None):
+            assert workspace_id == fx["ws_a"]
             captured_prompts.append(messages[1]["content"])
             return {
                 "ir_version": "1.2",

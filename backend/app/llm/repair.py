@@ -143,6 +143,7 @@ def attempt_repair(
                 purpose="query_repair",
                 messages=messages,
                 output_schema=_get_repair_schema(),
+                workspace_id=workspace_id,
             )
         except (LLMProviderError, LLMValidationError) as exc:
             last_error = f"Repair LLM call failed: {exc}"

@@ -493,8 +493,9 @@ def _run_end_to_end_eval_question(
 
     captured_prompts: list[str] = []
 
-    def _fake_groq_generate(*, user_id, purpose, messages, output_schema=None):
+    def _fake_groq_generate(*, user_id, purpose, messages, output_schema=None, workspace_id=None):
         assert purpose == "query_planning"
+        assert workspace_id == env["ws_id"]
         assert output_schema is not None
         # Enforce exact same JSON Schema check as real GroqAdapter.generate()
         jsonschema.validate(mock_planner_ir, output_schema)

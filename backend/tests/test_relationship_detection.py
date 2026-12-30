@@ -655,7 +655,10 @@ class TestIdempotencyAndDuplicatePrevention:
             {"id": "c2", "workspace_id": ws_id, "table_id": t_cust_id, "name": "customer_id", "data_type": "text", "nullable": False},
         ])
 
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
+        ):
             first = detect_and_persist_relationships(ws_id, jwt="valid-jwt")
             second = detect_and_persist_relationships(ws_id, jwt="valid-jwt")
 
@@ -709,7 +712,10 @@ class TestIdempotencyAndDuplicatePrevention:
             "confirmed": False,
         })
 
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
+        ):
             summary = detect_and_persist_relationships(ws_id, jwt="valid-jwt")
 
         # 3 pairs detected: (Orders, Customers), (Invoices, Customers), (Orders, Invoices)
@@ -752,7 +758,10 @@ class TestIdempotencyAndDuplicatePrevention:
             "confirmed": False,
         })
 
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
+        ):
             summary = detect_and_persist_relationships(ws_id, jwt="valid-jwt")
 
         assert summary.inserted == 0
@@ -793,10 +802,14 @@ class TestWorkspaceIsolation:
             {"id": "c3", "workspace_id": ws_b, "table_id": t_b1, "name": "customer_id", "data_type": "text"},
         ])
 
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})) as mock_rls:
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})) as mock_rls,
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()) as mock_svc,
+        ):
             summary = detect_and_persist_relationships(ws_a, jwt="jwt-for-a")
 
         assert mock_rls.called
+        assert mock_svc.called
         assert all(call.args == ("jwt-for-a",) for call in mock_rls.call_args_list)
         assert summary.inserted == 1
         assert len(store.tables["relationships"]) == 1
@@ -844,11 +857,28 @@ class TestWorkspaceIsolation:
             confidence=0.95,
         )
 
-        # Even if called directly without authorized_table_ids, the DB composite FK
-        # relationships_target_workspace_fkey rejects cross-workspace target_table_id.
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})):
-            with pytest.raises(RelationshipDetectionError, match="relationships_target_workspace_fkey"):
+        # SH-4: Even without caller-supplied authorized_table_ids, persist_relationships
+        # verifies catalog ownership via RLS and rejects BEFORE calling service_client().
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()) as spy_svc,
+        ):
+            with pytest.raises(RelationshipDetectionError, match="unauthorized table"):
                 persist_relationships(ws_a, [cross_ws_target], jwt="jwt-for-a")
+            spy_svc.assert_not_called()
+
+        # Defense-in-depth: DB composite FK also rejects cross-workspace target_table_id.
+        with pytest.raises(RuntimeError, match="relationships_target_workspace_fkey"):
+            store.service().table("relationships").insert({
+                "workspace_id": ws_a,
+                "source_table_id": t_a1,
+                "source_column": "customer_id",
+                "target_table_id": t_b1,
+                "target_column": "customer_id",
+                "confidence": 0.95,
+                "detection_method": "name_similarity",
+                "confirmed": False,
+            }).execute()
 
         assert store.tables["relationships"] == []
 
@@ -873,9 +903,25 @@ class TestWorkspaceIsolation:
             confidence=0.95,
         )
 
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})):
-            with pytest.raises(RelationshipDetectionError, match="relationships_source_workspace_fkey"):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()) as spy_svc,
+        ):
+            with pytest.raises(RelationshipDetectionError, match="unauthorized table"):
                 persist_relationships(ws_a, [cross_ws_source], jwt="jwt-for-a")
+            spy_svc.assert_not_called()
+
+        with pytest.raises(RuntimeError, match="relationships_source_workspace_fkey"):
+            store.service().table("relationships").insert({
+                "workspace_id": ws_a,
+                "source_table_id": t_b1,
+                "source_column": "customer_id",
+                "target_table_id": t_a1,
+                "target_column": "customer_id",
+                "confidence": 0.95,
+                "detection_method": "name_similarity",
+                "confirmed": False,
+            }).execute()
 
         assert store.tables["relationships"] == []
 
@@ -901,9 +947,15 @@ class TestWorkspaceIsolation:
             {"id": "c5", "workspace_id": ws_b, "table_id": t_b2, "name": "customer_id", "data_type": "text"},
         ])
 
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
+        ):
             detect_and_persist_relationships(ws_a, jwt="jwt-for-a")
-        with patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_b})):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_b})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
+        ):
             detect_and_persist_relationships(ws_b, jwt="jwt-for-b")
 
         # ws_a has 3 pairs (orders<->customers, invoices<->customers, orders<->invoices); ws_b has 1 pair
@@ -1001,6 +1053,7 @@ class TestIngestionIntegrationMockedDB:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch(
                 "app.api.files.detect_and_persist_relationships",
                 wraps=detect_and_persist_relationships,
@@ -1061,6 +1114,7 @@ class TestIngestionIntegrationMockedDB:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             client = _make_files_test_client(user_id=user_id, jwt="ws-jwt")
@@ -1107,6 +1161,7 @@ class TestIngestionIntegrationMockedDB:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             client = _make_files_test_client(user_id=user_id, jwt="ws-jwt")
@@ -1174,6 +1229,7 @@ class TestIngestionIntegrationMockedDB:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
             caplog.at_level(logging.ERROR),
         ):
@@ -1196,6 +1252,7 @@ class TestIngestionIntegrationMockedDB:
         # 2. Direct call to detect_and_persist_relationships NEVER swallows persistence errors
         with (
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             with pytest.raises(RelationshipDetectionError, match="Failed to persist"):

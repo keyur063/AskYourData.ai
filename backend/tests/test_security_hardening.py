@@ -1063,6 +1063,7 @@ class TestCrossModuleValidatorConsistency:
 
         with (
             patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             summary = detect_and_persist_relationships(ws_id, jwt="jwt-ws")

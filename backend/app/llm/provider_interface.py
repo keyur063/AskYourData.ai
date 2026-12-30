@@ -38,6 +38,8 @@ class LLMProvider(ABC):
         purpose: str,
         messages: list[dict[str, str]],
         output_schema: dict[str, Any] | None = None,
+        *,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Call the underlying LLM and return a validated dict.

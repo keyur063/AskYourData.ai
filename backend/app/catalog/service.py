@@ -116,16 +116,27 @@ def get_table_with_columns(workspace_id: str, table_id: str, jwt: str) -> dict |
         return None
 
     table_row = table_result.data[0]
+    ws_id_norm = str(workspace_id).lower()
 
     cols_result = (
         client
         .table("catalog_columns")
         .select("*")
         .eq("table_id", table_id)
+        .eq("workspace_id", str(workspace_id))
         .order("name")
         .execute()
     )
-    table_row["columns"] = cols_result.data
+    raw_cols = cols_result.data if isinstance(cols_result.data, list) else []
+    table_row["columns"] = [
+        col
+        for col in raw_cols
+        if isinstance(col, dict)
+        and (
+            col.get("workspace_id") is None
+            or str(col.get("workspace_id")).lower() == ws_id_norm
+        )
+    ]
     return table_row
 
 

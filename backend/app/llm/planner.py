@@ -183,6 +183,7 @@ def plan_query(
     table_name: str,
     columns_description: str,
     *,
+    workspace_id: str | None = None,
     related_tables: Sequence[Mapping[str, Any]] | None = None,
     relationships: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -251,6 +252,7 @@ def plan_query(
         purpose="query_planning",
         messages=messages,
         output_schema=_OUTPUT_SCHEMA,
+        workspace_id=workspace_id,
     )
 
     logger.info(

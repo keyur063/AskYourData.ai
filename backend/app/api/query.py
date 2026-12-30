@@ -405,6 +405,7 @@ async def query_workspace(
                 question=body.question,
                 table_name=table_name,
                 columns_description=columns_description,
+                workspace_id=ws_id,
                 related_tables=other_tables,
                 relationships=resolved_relationships,
             )
@@ -414,6 +415,7 @@ async def query_workspace(
                 question=body.question,
                 table_name=table_name,
                 columns_description=columns_description,
+                workspace_id=ws_id,
             )
     except LLMProviderError as exc:
         logger.error("Planner failed: %s", exc)

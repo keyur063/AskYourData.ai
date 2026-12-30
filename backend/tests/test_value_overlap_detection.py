@@ -981,6 +981,7 @@ class TestPersistenceAndConcurrencySafety:
 
         with (
             patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             summary = detect_and_persist_relationships(ws_id, jwt="ws-jwt")
@@ -1092,7 +1093,10 @@ class TestPersistenceAndConcurrencySafety:
         )
         refuted_vendor = _unordered_pair_key(t1, "vendor_id", t3, "vendor_id")
 
-        with patch("app.catalog.relationship_detection.rls_client", return_value=RacingClient()):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=RacingClient()),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
+        ):
             summary = persist_relationships(
                 ws_id,
                 [upgrade_cand],
@@ -1159,7 +1163,10 @@ class TestPersistenceAndConcurrencySafety:
             confidence=0.95,
             detection_method=DETECTION_METHOD_NAME_SIMILARITY,
         )
-        with patch("app.catalog.relationship_detection.rls_client", return_value=RacingUpgradeClient()):
+        with (
+            patch("app.catalog.relationship_detection.rls_client", return_value=RacingUpgradeClient()),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
+        ):
             summary = persist_relationships(
                 ws_id,
                 [stale_name_cand],
@@ -1208,6 +1215,7 @@ class TestCrossFormatSecurityAndIdempotency:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             client = _make_files_test_client(user_id=user_id, jwt="ws-jwt")
@@ -1286,6 +1294,7 @@ class TestCrossFormatSecurityAndIdempotency:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", wraps=store.download) as spy_fetch,
         ):
             client = _make_files_test_client(user_id=user_id, jwt="ws-jwt")
@@ -1381,6 +1390,7 @@ class TestCrossFormatSecurityAndIdempotency:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create_a),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls_a),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             client_a = _make_files_test_client(user_id=user_a, jwt="jwt-a")
@@ -1401,6 +1411,7 @@ class TestCrossFormatSecurityAndIdempotency:
             patch("app.api.files.upload_file", side_effect=store.upload),
             patch("app.api.files.create_catalog_entry", side_effect=fake_create_a),
             patch("app.catalog.relationship_detection.rls_client", return_value=rls_b),
+            patch("app.catalog.relationship_detection.service_client", return_value=svc),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
         ):
             client_b = _make_files_test_client(user_id=user_b, jwt="jwt-b")
@@ -1482,6 +1493,7 @@ class TestCrossFormatSecurityAndIdempotency:
 
         with (
             patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_a})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
             patch("app.catalog.relationship_detection.fetch_file") as spy_fetch,
         ):
             summary = detect_and_persist_relationships(ws_a, jwt="jwt-a")
@@ -1527,6 +1539,7 @@ class TestCrossFormatSecurityAndIdempotency:
 
         with (
             patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})),
+            patch("app.catalog.relationship_detection.service_client", return_value=store.service()),
             patch("app.catalog.relationship_detection.fetch_file", side_effect=store.download),
             caplog.at_level(logging.DEBUG),
         ):

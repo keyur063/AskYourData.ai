@@ -41,6 +41,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile, status
 import pandas as pd
+from postgrest.exceptions import APIError
 from pydantic import BaseModel
 
 from app.core.logging import get_logger
@@ -50,7 +51,9 @@ from app.ingestion.excel_parser import parse_excel
 from app.ingestion.parser import parse_csv
 from app.ingestion.schema_inference import infer_schema
 from app.ingestion.storage import (
+    StorageObjectExistsError,
     StoragePathValidationError,
+    delete_storage_object,
     upload_file,
     validate_upload_filename,
 )
@@ -93,6 +96,82 @@ def _slugify(name: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "_", s)
     s = s.strip("_")
     return s or "sheet"
+
+
+def _is_definitive_db_insert_failure(exc: Exception) -> bool:
+    """Return True iff `exc` is a definitive database/PostgREST rejection (not a transport/timeout ambiguity).
+
+    Ambiguous network, transport, timeout, or transient server errors return
+    False so callers never delete a Storage object whose DB insert may have
+    actually committed.
+    """
+    if not isinstance(exc, APIError):
+        return False
+    code = str(getattr(exc, "code", "") or "").strip().upper()
+    if not code:
+        return False
+    # PostgreSQL SQLSTATE client/constraint classes (data, integrity, syntax/privilege)
+    if len(code) == 5 and code[:2] in {"22", "23", "42"}:
+        return True
+    # PostgREST deterministic request/schema rejection codes (PGRST1xx / PGRST2xx)
+    if code.startswith(("PGRST1", "PGRST2")):
+        return True
+    return False
+
+
+def _is_unique_violation(exc: Exception) -> bool:
+    return isinstance(exc, APIError) and str(getattr(exc, "code", "") or "").strip() == "23505"
+
+
+def _cleanup_unreferenced_storage_object(
+    *,
+    workspace_id: str,
+    content_hash: str,
+    filename: str,
+    storage_path: str,
+) -> None:
+    """Compensating Storage cleanup ONLY when confirmed unreferenced in `files`.
+
+    Never deletes if a `files` row references `(workspace_id, storage_path)` or
+    if the verification lookup itself fails ambiguously.
+    """
+    try:
+        ref_check = (
+            service_client()
+            .table("files")
+            .select("id")
+            .eq("workspace_id", workspace_id)
+            .eq("storage_path", storage_path)
+            .execute()
+        )
+    except Exception as check_exc:
+        logger.warning(
+            "Skipping compensating Storage delete ws=%s hash_prefix=%s: "
+            "metadata verification failed err_type=%s",
+            workspace_id, content_hash[:12], type(check_exc).__name__,
+        )
+        return
+
+    if ref_check.data:
+        logger.warning(
+            "Skipping compensating Storage delete ws=%s hash_prefix=%s: "
+            "object is referenced by an existing files record",
+            workspace_id, content_hash[:12],
+        )
+        return
+
+    try:
+        delete_storage_object(
+            workspace_id=workspace_id,
+            content_hash=content_hash,
+            filename=filename,
+            storage_path=storage_path,
+        )
+    except Exception as del_exc:
+        logger.error(
+            "Compensating Storage delete failed ws=%s hash_prefix=%s err_type=%s",
+            workspace_id, content_hash[:12], type(del_exc).__name__,
+        )
 
 
 def _derive_table_name(base_stem: str, sheet_name: str, total_sheets: int) -> str:
@@ -200,9 +279,11 @@ async def upload_file_endpoint(
             ),
         )
 
-    # ── 5. Upload to Supabase Storage ────────────────────────────────────
+    # ── 5. Upload to Supabase Storage (upsert disabled; canonical MIME) ──
+    created_storage_object = False
     try:
         storage_path = upload_file(ws_id, content_hash, filename, raw)
+        created_storage_object = True
     except StoragePathValidationError as exc:
         logger.warning(
             "storage path validation failed ws=%s reason=%s",
@@ -212,7 +293,21 @@ async def upload_file_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    except StorageObjectExistsError as exc:
+        # Pre-existing Storage object — ownership not established; never delete.
+        logger.warning(
+            "storage object collision ws=%s hash_prefix=%s",
+            ws_id, content_hash[:12],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"This file already exists in workspace storage "
+                f"(content hash: {content_hash[:12]}...)."
+            ),
+        ) from exc
     except Exception as exc:
+        # Ambiguous upload/network error — ownership not established; never delete.
         logger.error("storage upload failed ws=%s err_type=%s", ws_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -237,13 +332,34 @@ async def upload_file_endpoint(
             .execute()
         )
     except Exception as exc:
-        logger.error("files insert failed ws=%s err=%s", ws_id, exc)
+        logger.error("files insert failed ws=%s err_type=%s", ws_id, type(exc).__name__)
+        if created_storage_object and _is_definitive_db_insert_failure(exc):
+            _cleanup_unreferenced_storage_object(
+                workspace_id=ws_id,
+                content_hash=content_hash,
+                filename=filename,
+                storage_path=storage_path,
+            )
+        elif created_storage_object:
+            logger.warning(
+                "Ambiguous files insert failure ws=%s hash_prefix=%s — preserving Storage object",
+                ws_id, content_hash[:12],
+            )
+        if _is_unique_violation(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"This file has already been uploaded to this workspace "
+                    f"(content hash: {content_hash[:12]}...)."
+                ),
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save file record.",
         ) from exc
 
     if not result.data:
+        # Empty response without definitive error is ambiguous — do not delete Storage object.
         raise HTTPException(status_code=500, detail="File insert returned no data.")
 
     file_row = result.data[0]

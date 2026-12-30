@@ -19,10 +19,13 @@ Important scope & semantic boundaries:
     evidence is inconclusive or leaves confidence unchanged.
   - Conservative precision-first design: generic columns such as `id`, `name`,
     `date`, `status`, and `description` never produce standalone matches.
-  - All database reads and writes use `rls_client(jwt)` so PostgreSQL RLS
-    policies (`ws_isolation_files`, `ws_isolation_catalog_tables`,
-    `ws_isolation_catalog_columns`, `ws_isolation_relationships`) remain
-    enforced end-to-end.
+  - All database reads run under `rls_client(jwt)` so PostgreSQL RLS policies
+    (`ws_isolation_files`, `ws_isolation_catalog_tables`,
+    `ws_isolation_catalog_columns`, `ws_isolation_relationships`) enforce
+    workspace isolation on read paths. After explicit RLS-backed workspace
+    and catalog table authorization, validated relationship writes run via
+    `service_client()` (SH-4 removes direct authenticated writes on
+    backend-managed metadata tables).
 
 Matching rules & confidence calculation
 ---------------------------------------
@@ -114,7 +117,7 @@ from app.catalog.value_overlap import (
 )
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.core.supabase_client import rls_client
+from app.core.supabase_client import rls_client, service_client
 from app.ingestion.excel_parser import _sheet_to_dataframe
 from app.ingestion.storage import (
     StoragePathValidationError,
@@ -1751,10 +1754,18 @@ def persist_relationships(
     authorized_table_ids: frozenset[str] | None = None,
     refuted_pairs: Iterable[frozenset[tuple[str, str]]] | None = None,
 ) -> DetectionSummary:
-    """Idempotently persist candidate relationships via `rls_client`.
+    """Idempotently persist candidate relationships after RLS authorization.
 
-    Guarantees:
-      - All queries/writes run under `rls_client(jwt)` (never service-role).
+    Guarantees (SH-4):
+      - Workspace and catalog table ownership are ALWAYS verified via
+        `rls_client(jwt)` before any privileged write. Caller-provided
+        `workspace_id` or `authorized_table_ids` are never trusted without
+        RLS-backed catalog verification (if `authorized_table_ids` is passed,
+        it can only narrow—never widen—the RLS-verified table set).
+      - Existing relationships are read via `rls_client(jwt)` (`FOR SELECT`).
+      - Only validated mutations (INSERT / UPDATE / DELETE) execute via
+        `service_client()`. If zero mutations are required, `service_client()`
+        is not called.
       - Both `source_table_id` and `target_table_id` must belong to
         `workspace_id` and be distinct (no self-table or cross-workspace rows).
       - Duplicate and mirrored pairs are prevented via unordered endpoint keys.
@@ -1773,30 +1784,34 @@ def persist_relationships(
       - Repeated detection with unchanged state performs zero writes.
 
     Raises:
-        RelationshipDetectionError: on validation or database persistence error.
+        RelationshipDetectionError: on validation, authorization, or database
+            persistence error.
     """
-    ws_id = str(workspace_id)
+    ws_id = str(workspace_id).strip() if workspace_id is not None else ""
+    if not ws_id:
+        raise RelationshipDetectionError("Workspace identifier is required.")
+
     refuted_set: frozenset[frozenset[tuple[str, str]]] = (
         frozenset(refuted_pairs) if refuted_pairs is not None else frozenset()
     )
     if not candidates and not refuted_set:
         return DetectionSummary(workspace_id=ws_id, detected=())
 
-    # Validate every candidate before touching the database.
+    # Validate candidate & refuted-pair structural invariants before any DB I/O.
+    referenced_table_ids: set[str] = set()
     for cand in candidates:
         if str(cand.workspace_id) != ws_id:
             raise RelationshipDetectionError(
                 f"Candidate workspace mismatch: expected {ws_id}, got {cand.workspace_id}"
             )
-        if str(cand.source_table_id) == str(cand.target_table_id):
+        src_tid = str(cand.source_table_id)
+        tgt_tid = str(cand.target_table_id)
+        if src_tid == tgt_tid:
             raise RelationshipDetectionError(
-                f"Self-table relationship rejected for table {cand.source_table_id}"
+                f"Self-table relationship rejected for table {src_tid}"
             )
         if authorized_table_ids is not None:
-            if (
-                str(cand.source_table_id) not in authorized_table_ids
-                or str(cand.target_table_id) not in authorized_table_ids
-            ):
+            if src_tid not in authorized_table_ids or tgt_tid not in authorized_table_ids:
                 raise RelationshipDetectionError(
                     "Refusing to persist relationship referencing a table outside "
                     f"workspace {ws_id}."
@@ -1809,28 +1824,75 @@ def persist_relationships(
             raise RelationshipDetectionError(
                 f"Unsupported automated detection_method: {cand.detection_method}"
             )
+        referenced_table_ids.add(src_tid)
+        referenced_table_ids.add(tgt_tid)
 
-    # Validate every refuted pair against workspace allowlist and self-table rules.
     for pair_key in refuted_set:
         endpoints = list(pair_key)
         if len(endpoints) != 2:
             raise RelationshipDetectionError("Invalid refuted relationship pair key.")
         (tid_a, _col_a), (tid_b, _col_b) = endpoints[0], endpoints[1]
-        if str(tid_a) == str(tid_b):
+        tid_a_str, tid_b_str = str(tid_a), str(tid_b)
+        if tid_a_str == tid_b_str:
             raise RelationshipDetectionError(
-                f"Self-table relationship rejected in refuted_pairs for table {tid_a}"
+                f"Self-table relationship rejected in refuted_pairs for table {tid_a_str}"
             )
         if authorized_table_ids is not None:
-            if str(tid_a) not in authorized_table_ids or str(tid_b) not in authorized_table_ids:
+            if tid_a_str not in authorized_table_ids or tid_b_str not in authorized_table_ids:
                 raise RelationshipDetectionError(
                     "Refusing to delete relationship referencing a table outside "
                     f"workspace {ws_id}."
                 )
+        referenced_table_ids.add(tid_a_str)
+        referenced_table_ids.add(tid_b_str)
+
+    # Explicit RLS-backed workspace and catalog table authorization MUST succeed
+    # before invoking service_client() for any mutation. Because catalog_tables
+    # is protected by ws_isolation_catalog_tables (`is_workspace_member(workspace_id)`),
+    # only tables belonging to a workspace the caller is actually a member of
+    # are returned here.
+    try:
+        read_client = rls_client(jwt)
+        auth_tables_resp = (
+            read_client
+            .table("catalog_tables")
+            .select("id, workspace_id")
+            .eq("workspace_id", ws_id)
+            .execute()
+        )
+    except Exception as exc:
+        logger.error("Failed to authorize workspace catalog tables for ws=%s: %s", ws_id, exc)
+        raise RelationshipDetectionError(
+            f"Failed to authorize catalog tables for workspace {ws_id}: {exc}"
+        ) from exc
+
+    rls_authorized_table_ids: frozenset[str] = frozenset(
+        str(row["id"])
+        for row in (auth_tables_resp.data or [])
+        if isinstance(row, dict)
+        and row.get("id") is not None
+        and str(row.get("workspace_id")) == ws_id
+    )
+    effective_authorized_ids = (
+        rls_authorized_table_ids & frozenset(str(tid) for tid in authorized_table_ids)
+        if authorized_table_ids is not None
+        else rls_authorized_table_ids
+    )
+
+    unauthorized_refs = referenced_table_ids - effective_authorized_ids
+    if unauthorized_refs:
+        logger.warning(
+            "Rejected relationship persistence for ws=%s: unauthorized table reference(s) count=%d",
+            ws_id, len(unauthorized_refs),
+        )
+        raise RelationshipDetectionError(
+            "Refusing to persist relationship referencing an unauthorized table "
+            f"outside workspace {ws_id}."
+        )
 
     try:
-        client = rls_client(jwt)
         existing_resp = (
-            client
+            read_client
             .table("relationships")
             .select(
                 "id, workspace_id, source_table_id, source_column, "
@@ -1937,10 +1999,26 @@ def persist_relationships(
             continue
         rows_to_delete.append(str(existing["id"]))
 
+    if not rows_to_insert and not rows_to_update and not rows_to_delete:
+        return DetectionSummary(
+            workspace_id=ws_id,
+            detected=tuple(candidates),
+            inserted=0,
+            updated=0,
+            skipped=skipped_protected + skipped_unchanged,
+            skipped_protected=skipped_protected,
+            skipped_unchanged=skipped_unchanged,
+            deleted=0,
+        )
+
+    # All workspace/catalog authorization checks passed above; perform
+    # backend-managed metadata mutations via service_client() (SH-4).
+    write_client = service_client()
+
     actual_inserted = 0
     if rows_to_insert:
         try:
-            ins_resp = client.table("relationships").insert(rows_to_insert).execute()
+            ins_resp = write_client.table("relationships").insert(rows_to_insert).execute()
             actual_inserted = (
                 len(ins_resp.data) if isinstance(ins_resp.data, list) else len(rows_to_insert)
             )
@@ -1961,7 +2039,7 @@ def persist_relationships(
     for rel_id, new_confidence, new_method in rows_to_update:
         try:
             query = (
-                client
+                write_client
                 .table("relationships")
                 .update({
                     "confidence": new_confidence,
@@ -2000,7 +2078,7 @@ def persist_relationships(
     for rel_id in rows_to_delete:
         try:
             del_resp = (
-                client
+                write_client
                 .table("relationships")
                 .delete()
                 .eq("id", rel_id)

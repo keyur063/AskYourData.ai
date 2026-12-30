@@ -48,6 +48,8 @@ class GroqAdapter(LLMProvider):
         purpose: str,
         messages: list[dict[str, str]],
         output_schema: dict[str, Any] | None = None,
+        *,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Call Groq and return a validated dict.
 
@@ -108,18 +110,27 @@ class GroqAdapter(LLMProvider):
             input_tokens, output_tokens,
         )
 
-        # Log to llm_usage table (best-effort — don't fail the request)
-        try:
-            _log_usage(
-                user_id=user_id,
-                provider="groq",
-                model=model,
-                purpose=purpose,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
+        # Log to llm_usage table (best-effort — don't fail the request).
+        # workspace_id is NOT NULL in llm_usage, so skip DB write only when
+        # called without a workspace context (e.g. offline/standalone tests).
+        if workspace_id:
+            try:
+                _log_usage(
+                    workspace_id=workspace_id,
+                    user_id=user_id,
+                    provider="groq",
+                    model=model,
+                    purpose=purpose,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                )
+            except Exception as exc:
+                logger.warning("Failed to log llm_usage: %s", exc)
+        else:
+            logger.debug(
+                "Skipping llm_usage DB insert because workspace_id was not provided (purpose=%s user=%s)",
+                purpose, user_id,
             )
-        except Exception as exc:
-            logger.warning("Failed to log llm_usage: %s", exc)
 
         # --- Parse and validate ------------------------------------------
         if output_schema is None:
@@ -143,6 +154,7 @@ class GroqAdapter(LLMProvider):
 
 
 def _log_usage(
+    workspace_id: str,
     user_id: str,
     provider: str,
     model: str,
@@ -154,6 +166,7 @@ def _log_usage(
     from app.core.supabase_client import service_client
 
     service_client().table("llm_usage").insert({
+        "workspace_id": workspace_id,
         "user_id": user_id,
         "provider": provider,
         "model": model,

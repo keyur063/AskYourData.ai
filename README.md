@@ -89,6 +89,13 @@ frontend/app/
   3. `db/schema-phase2-catalog-tables-source-sheet.sql` — nullable `catalog_tables.source_sheet` column for Excel worksheet tracking
   4. `db/schema-phase2-relationships-workspace-fk.sql` — workspace-scoped composite foreign keys on `relationships`
   5. `db/schema-phase2-catalog-tables-file-workspace-fk.sql` — workspace-scoped composite foreign key from `catalog_tables` to `files`
+  6. `db/schema-phase2-metadata-permissions-and-workspace-fks.sql` — SH-4 SELECT-only authenticated metadata permissions / `user_api_keys` lockdown and SH-5 workspace-scoped composite FKs on `catalog_columns` and `llm_usage` (requires PostgreSQL 15+)
+- Supabase Storage bucket configuration (backend-managed via Dashboard → Storage):
+  - Create a **private** bucket named `files` (`public = false`).
+  - Set the bucket file size limit to **5 MiB** (`5,242,880` bytes, matching `MAX_FILE_SIZE_MB=5`).
+  - Restrict allowed MIME types to `text/csv` and `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`.
+  - Keep **zero** `PUBLIC`, `anon`, or `authenticated` RLS policies on `storage.objects` for the `files` bucket — all Storage reads, uploads (`upsert = false`), and compensating cleanups are mediated exclusively by the backend `service_role` client after workspace and path validation.
+  - **Existing project cleanup:** if upgrading an earlier Supabase project, inspect Storage → Policies and remove any legacy `storage.objects` policy such as `"workspace members can access their files"` (`ALL` granted to `PUBLIC`) where present.
 - A Groq API key from [console.groq.com](https://console.groq.com) — each
   user of the app provides their own; you'll need one for your own testing
 

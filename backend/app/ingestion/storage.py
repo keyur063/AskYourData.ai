@@ -20,6 +20,9 @@ import re
 import unicodedata
 from uuid import UUID
 
+from storage3.exceptions import StorageApiError
+from storage3.utils import StorageException
+
 from app.core.logging import get_logger
 from app.core.supabase_client import service_client
 
@@ -28,6 +31,10 @@ logger = get_logger(__name__)
 BUCKET = "files"
 
 ALLOWED_STORAGE_EXTENSIONS: frozenset[str] = frozenset({".csv", ".xlsx"})
+EXTENSION_MIME_TYPES: dict[str, str] = {
+    ".csv": "text/csv",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
 MAX_FILENAME_CHARS = 255
 MAX_FILENAME_UTF8_BYTES = 255
 
@@ -50,6 +57,10 @@ class StoragePathValidationError(ValueError):
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
+
+
+class StorageObjectExistsError(RuntimeError):
+    """Raised when Storage rejects an upload because the target object already exists."""
 
 
 @dataclass(frozen=True)
@@ -273,6 +284,46 @@ def authorize_storage_object(
     )
 
 
+def get_canonical_mime_type(filename: str | None) -> str:
+    """Return the canonical Storage MIME type for a validated `.csv` or `.xlsx` filename."""
+    _, ext = validate_upload_filename_with_ext(filename)
+    return EXTENSION_MIME_TYPES[ext]
+
+
+def _is_storage_collision_error(exc: Exception) -> bool:
+    """Return True iff `exc` represents a definitive Storage object-already-exists conflict."""
+    if not isinstance(exc, (StorageApiError, StorageException)):
+        return False
+
+    status_val = getattr(exc, "status", None)
+    if status_val is None:
+        status_val = getattr(exc, "status_code", None)
+    code_val = str(getattr(exc, "code", "") or "").strip().lower()
+    msg_val = str(getattr(exc, "message", "") or "").strip().lower()
+
+    if exc.args and isinstance(exc.args[0], dict):
+        payload = exc.args[0]
+        if status_val is None:
+            status_val = payload.get("statusCode") or payload.get("status")
+        if not code_val:
+            code_val = str(payload.get("error") or payload.get("code") or "").strip().lower()
+        if not msg_val:
+            msg_val = str(payload.get("message") or "").strip().lower()
+
+    try:
+        status_int = int(status_val) if status_val is not None else None
+    except (TypeError, ValueError):
+        status_int = None
+
+    if status_int == 409:
+        return True
+    if code_val in {"duplicate", "resourcealreadyexists", "already_exists", "409"}:
+        return True
+    if status_int == 400 and "already exists" in msg_val:
+        return True
+    return False
+
+
 def upload_file(
     workspace_id: str,
     content_hash: str,
@@ -282,18 +333,33 @@ def upload_file(
     """
     Validate path components and upload raw bytes to Supabase Storage.
 
-    Returns the validated storage path (used as the `storage_path` column in
-    the `files` table). Raises `StoragePathValidationError` before touching
-    `service_client()` if any path component is invalid.
+    Uses canonical MIME types (`text/csv` for `.csv`, OOXML MIME for `.xlsx`)
+    and `upsert="false"` so pre-existing objects are never silently overwritten.
+    Returns the validated storage path only when this call created the new
+    object. Raises:
+      - `StoragePathValidationError` before touching `service_client()` if any
+        path component is invalid.
+      - `StorageObjectExistsError` on definitive Storage object collision.
     """
-    storage_path = build_storage_path(workspace_id, content_hash, filename)
+    clean_filename, ext = validate_upload_filename_with_ext(filename)
+    storage_path = build_storage_path(workspace_id, content_hash, clean_filename)
+    content_type = EXTENSION_MIME_TYPES[ext]
     try:
         service_client().storage.from_(BUCKET).upload(
             path=storage_path,
             file=data,
-            file_options={"content-type": "text/csv", "upsert": "true"},
+            file_options={"content-type": content_type, "upsert": "false"},
         )
     except Exception as exc:
+        if _is_storage_collision_error(exc):
+            logger.warning(
+                "Storage object collision ws=%s hash_prefix=%s",
+                workspace_id,
+                content_hash[:12],
+            )
+            raise StorageObjectExistsError(
+                "A file with this exact content and filename already exists in workspace storage."
+            ) from exc
         logger.error(
             "Storage upload failed ws=%s hash_prefix=%s err_type=%s",
             workspace_id,
@@ -302,12 +368,40 @@ def upload_file(
         )
         raise
     logger.info(
-        "Storage upload OK ws=%s hash_prefix=%s bytes=%d",
+        "Storage upload OK ws=%s hash_prefix=%s mime=%s bytes=%d",
         workspace_id,
         content_hash[:12],
+        content_type,
         len(data),
     )
     return storage_path
+
+
+def delete_storage_object(
+    *,
+    workspace_id: str,
+    content_hash: str,
+    filename: str,
+    storage_path: str,
+) -> None:
+    """Delete a validated Storage object after verifying exact workspace/path consistency.
+
+    Intended strictly for compensating cleanup of a newly created object whose
+    subsequent metadata insert definitively failed. Never accepts raw unvalidated
+    paths.
+    """
+    validated_path = validate_workspace_storage_path(
+        workspace_id,
+        storage_path,
+        expected_content_hash=content_hash,
+        expected_filename=filename,
+    )
+    service_client().storage.from_(BUCKET).remove([validated_path])
+    logger.info(
+        "Storage compensating delete OK ws=%s hash_prefix=%s",
+        workspace_id,
+        content_hash[:12],
+    )
 
 
 def fetch_file(
