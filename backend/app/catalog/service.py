@@ -127,3 +127,87 @@ def get_table_with_columns(workspace_id: str, table_id: str, jwt: str) -> dict |
     )
     table_row["columns"] = cols_result.data
     return table_row
+
+
+def get_workspace_tables_with_columns(workspace_id: str, jwt: str) -> list[dict]:
+    """Return all catalog_tables in a workspace with nested columns (RLS-enforced).
+
+    Enforces workspace_id filtering both in the RLS-scoped query and in
+    application code as defense-in-depth.
+    """
+    from app.core.supabase_client import rls_client
+
+    ws_id = str(workspace_id)
+    client = rls_client(jwt)
+
+    tables_resp = (
+        client
+        .table("catalog_tables")
+        .select("*")
+        .eq("workspace_id", ws_id)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    raw_tables = getattr(tables_resp, "data", None)
+    if not isinstance(raw_tables, list):
+        return []
+
+    tables: list[dict] = [
+        dict(row)
+        for row in raw_tables
+        if isinstance(row, dict) and str(row.get("workspace_id", "")).lower() == ws_id.lower()
+    ]
+    if not tables:
+        return []
+
+    cols_resp = (
+        client
+        .table("catalog_columns")
+        .select("*")
+        .eq("workspace_id", ws_id)
+        .order("name")
+        .execute()
+    )
+    raw_cols = getattr(cols_resp, "data", None)
+    cols_by_table: dict[str, list[dict]] = {}
+    if isinstance(raw_cols, list):
+        for col in raw_cols:
+            if not isinstance(col, dict):
+                continue
+            if str(col.get("workspace_id", "")).lower() != ws_id.lower():
+                continue
+            tid = str(col.get("table_id", ""))
+            if tid:
+                cols_by_table.setdefault(tid, []).append(col)
+
+    for tbl in tables:
+        tbl["columns"] = cols_by_table.get(str(tbl.get("id", "")), [])
+
+    return tables
+
+
+def get_workspace_relationships(workspace_id: str, jwt: str) -> list[dict]:
+    """Return all relationships in a workspace (RLS-enforced).
+
+    Enforces workspace_id filtering both in the RLS-scoped query and in
+    application code as defense-in-depth.
+    """
+    from app.core.supabase_client import rls_client
+
+    ws_id = str(workspace_id)
+    resp = (
+        rls_client(jwt)
+        .table("relationships")
+        .select("*")
+        .eq("workspace_id", ws_id)
+        .execute()
+    )
+    raw_rels = getattr(resp, "data", None)
+    if not isinstance(raw_rels, list):
+        return []
+
+    return [
+        dict(row)
+        for row in raw_rels
+        if isinstance(row, dict) and str(row.get("workspace_id", "")).lower() == ws_id.lower()
+    ]

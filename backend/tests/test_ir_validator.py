@@ -236,17 +236,188 @@ class TestInvalidIR:
                 "justification": "test",
             })
 
-    def test_joins_rejected(self):
-        with pytest.raises(IRValidationError, match="single-table queries only"):
+    def test_valid_inner_join_passes(self):
+        """P2.3.1: valid structured IR with an inner join must pass."""
+        validate_ir({
+            "ir_version": "1.2",
+            "kind": "structured",
+            "source": "orders",
+            "operation": "aggregation",
+            "joins": [{
+                "left": "orders",
+                "right": "customers",
+                "left_column": "customer_id",
+                "right_column": "id",
+                "join_type": "inner",
+                "relationship_confidence": 0.95,
+            }],
+            "metrics": [{"column": "orders.amount", "aggregation": "SUM", "alias": "total"}],
+            "group_by": ["customers.customer_name"],
+        })
+
+    def test_valid_left_join_and_chained_join_pass(self):
+        """P2.3.1: valid LEFT join and multi-hop connected joins pass."""
+        validate_ir({
+            "ir_version": "1.2",
+            "kind": "structured",
+            "source": "orders",
+            "operation": "lookup",
+            "joins": [
+                {
+                    "left": "orders",
+                    "right": "customers",
+                    "left_column": "customer_id",
+                    "right_column": "id",
+                    "join_type": "left",
+                },
+                {
+                    "left": "customers",
+                    "right": "regions",
+                    "left_column": "region_id",
+                    "right_column": "id",
+                    "join_type": "inner",
+                    "relationship_confidence": 0.88,
+                },
+            ],
+            "dimensions": ["orders.order_id", "customers.name", "regions.region_name"],
+        })
+
+    def test_malformed_joins_rejected(self):
+        """P2.3.1: malformed or unsupported joins must be rejected."""
+        # Missing required field (right_column)
+        with pytest.raises(IRValidationError):
             validate_ir({
                 "ir_version": "1.2",
                 "kind": "structured",
                 "source": "orders",
-                "operation": "aggregation",
+                "operation": "lookup",
                 "joins": [{
                     "left": "orders",
                     "right": "customers",
                     "left_column": "customer_id",
+                    "join_type": "inner",
+                }],
+            })
+
+        # Unsupported join_type ("full" / "right" / "cross")
+        for bad_type in ("right", "full", "outer", "cross"):
+            with pytest.raises(IRValidationError):
+                validate_ir({
+                    "ir_version": "1.2",
+                    "kind": "structured",
+                    "source": "orders",
+                    "operation": "lookup",
+                    "joins": [{
+                        "left": "orders",
+                        "right": "customers",
+                        "left_column": "customer_id",
+                        "right_column": "id",
+                        "join_type": bad_type,
+                    }],
+                })
+
+        # Extra disallowed property on join object
+        with pytest.raises(IRValidationError):
+            validate_ir({
+                "ir_version": "1.2",
+                "kind": "structured",
+                "source": "orders",
+                "operation": "lookup",
+                "joins": [{
+                    "left": "orders",
+                    "right": "customers",
+                    "left_column": "customer_id",
+                    "right_column": "id",
+                    "join_type": "inner",
+                    "extra_sql": "OR 1=1",
+                }],
+            })
+
+        # relationship_confidence out of bounds
+        with pytest.raises(IRValidationError):
+            validate_ir({
+                "ir_version": "1.2",
+                "kind": "structured",
+                "source": "orders",
+                "operation": "lookup",
+                "joins": [{
+                    "left": "orders",
+                    "right": "customers",
+                    "left_column": "customer_id",
+                    "right_column": "id",
+                    "join_type": "inner",
+                    "relationship_confidence": 1.5,
+                }],
+            })
+
+        # Self-join unsupported
+        with pytest.raises(IRValidationError, match="self-join"):
+            validate_ir({
+                "ir_version": "1.2",
+                "kind": "structured",
+                "source": "employees",
+                "operation": "lookup",
+                "joins": [{
+                    "left": "employees",
+                    "right": "employees",
+                    "left_column": "manager_id",
+                    "right_column": "id",
+                    "join_type": "left",
+                }],
+            })
+
+        # Disconnected join (left is not source or previously joined)
+        with pytest.raises(IRValidationError, match="disconnected"):
+            validate_ir({
+                "ir_version": "1.2",
+                "kind": "structured",
+                "source": "orders",
+                "operation": "lookup",
+                "joins": [{
+                    "left": "products",
+                    "right": "customers",
+                    "left_column": "customer_id",
+                    "right_column": "id",
+                    "join_type": "inner",
+                }],
+            })
+
+        # Duplicate right table
+        with pytest.raises(IRValidationError, match="duplicate right table"):
+            validate_ir({
+                "ir_version": "1.2",
+                "kind": "structured",
+                "source": "orders",
+                "operation": "lookup",
+                "joins": [
+                    {
+                        "left": "orders",
+                        "right": "customers",
+                        "left_column": "customer_id",
+                        "right_column": "id",
+                        "join_type": "inner",
+                    },
+                    {
+                        "left": "orders",
+                        "right": "customers",
+                        "left_column": "billing_customer_id",
+                        "right_column": "id",
+                        "join_type": "left",
+                    },
+                ],
+            })
+
+        # Blank / whitespace-only identifiers
+        with pytest.raises(IRValidationError, match="blank"):
+            validate_ir({
+                "ir_version": "1.2",
+                "kind": "structured",
+                "source": "orders",
+                "operation": "lookup",
+                "joins": [{
+                    "left": "orders",
+                    "right": "customers",
+                    "left_column": "   ",
                     "right_column": "id",
                     "join_type": "inner",
                 }],

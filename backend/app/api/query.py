@@ -1,17 +1,21 @@
 """
 Query router — POST /workspaces/{id}/query.
 
-Implemented in tickets L5.4 (Session 5) + L6.1 repair loop (Session 6).
+Implemented in tickets L5.4 (Session 5) + L6.1 repair loop (Session 6);
+hardened in SH-1; extended in P2.3 for workspace-isolated multi-table joins.
 
 Orchestrates the full pipeline:
-  1. Catalog lookup (table + columns for the workspace)
-  2. LLM planner (NL → IR)
-  3. Confidence check (L5.3 fallback)
-  4. IR validation (L4.1)
-  5. IR → SQL compilation (L4.3)
-  6. Safety validation (L4.2, inside execute_query)
-  7. DuckDB execution with caps (L4.4)
-  8. On execution error → one repair attempt (L6.1)
+  0. Write-intent pre-check (question-level)
+  1. Primary table + file authorization via RLS & SH-1 Storage metadata checks
+  1.5. Workspace catalog tables & relationships lookup via RLS (multi-table context)
+  2. LLM planner (NL → IR, single-table or multi-table)
+  3. Confidence check (L5.3 + P2.3.4 relationship confidence fallback)
+  4. IR validation (L4.1 + P2.3.1 structured join validation)
+  4.5. Join & workspace isolation safety check (P2.3.3 — BEFORE Storage access)
+  5. IR → SQL compilation (L4.3 + P2.3.2) + SQL safety check (L4.2 — BEFORE Storage access)
+  6. Authorized Storage fetch (SH-1 boundary, deduplicated by file_id)
+  7. DuckDB execution with caps (L4.4 + P2.3.2 single- or multi-table)
+  8. On genuine SQL error → one bounded repair attempt (L6.1 + P2.3.3 re-validation)
   9. Return results + generated SQL
 """
 from __future__ import annotations
@@ -28,10 +32,29 @@ import duckdb
 
 from app.core.logging import get_logger
 from app.core.security import CurrentUser, require_user
-from app.catalog.service import get_tables, get_table_with_columns
-from app.execution.duckdb_backend import compile_ir, execute_query, ComplexityCapError, FileLoadError
-from app.execution.safety_validator import SQLSafetyError
+from app.catalog.service import (
+    get_tables,
+    get_table_with_columns,
+    get_workspace_relationships,
+    get_workspace_tables_with_columns,
+)
+from app.execution.duckdb_backend import (
+    compile_ir,
+    execute_multi_table_query,
+    execute_query,
+    ComplexityCapError,
+    FileLoadError,
+    JoinCompilationError,
+    TableSource,
+)
+from app.execution.safety_validator import (
+    JoinSafetyError,
+    SQLSafetyError,
+    validate_join_safety,
+    validate_sql_safety,
+)
 from app.ingestion.storage import (
+    AuthorizedStorageObject,
     StoragePathValidationError,
     authorize_storage_object,
     fetch_file,
@@ -101,6 +124,174 @@ def _sanitize_error_for_client(message: str) -> str:
     return _SERVER_PATH_RE.sub("[redacted-path]", message)
 
 
+def _authorize_workspace_file(
+    ws_id: str,
+    canonical_file_id: str,
+    jwt: str,
+    *,
+    table_id: str,
+) -> AuthorizedStorageObject:
+    """Retrieve and authorize a workspace file record via RLS + SH-1 checks."""
+    from app.core.supabase_client import rls_client
+
+    try:
+        file_resp = (
+            rls_client(jwt)
+            .table("files")
+            .select("id, workspace_id, filename, content_hash, storage_path, state")
+            .eq("id", canonical_file_id)
+            .eq("workspace_id", ws_id)
+            .maybe_single()
+            .execute()
+        )
+    except Exception as exc:
+        logger.error(
+            "Source file metadata lookup failed ws=%s table=%s file=%s err_type=%s",
+            ws_id, table_id, canonical_file_id, type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load the source data file. Please try again or re-upload the file.",
+        ) from exc
+
+    file_row = getattr(file_resp, "data", None) if file_resp is not None else None
+    if not isinstance(file_row, dict):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Source file not found.",
+        )
+
+    returned_file_id = parse_canonical_uuid(file_row.get("id"))
+    returned_file_ws = parse_canonical_uuid(file_row.get("workspace_id"))
+    if returned_file_id != canonical_file_id or returned_file_ws != ws_id:
+        logger.warning(
+            "Source file identity mismatch ws=%s table=%s file=%s",
+            ws_id, table_id, canonical_file_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Source file not found.",
+        )
+
+    if file_row.get("state") != "READY":
+        logger.warning(
+            "Source file not in READY state ws=%s table=%s file=%s",
+            ws_id, table_id, canonical_file_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Source file is not ready for querying.",
+        )
+
+    try:
+        return authorize_storage_object(
+            workspace_id=ws_id,
+            file_id=canonical_file_id,
+            storage_path=file_row.get("storage_path"),
+            expected_content_hash=file_row.get("content_hash"),
+            expected_filename=file_row.get("filename"),
+        )
+    except StoragePathValidationError as exc:
+        logger.error(
+            "Invalid source file storage metadata ws=%s table=%s file=%s reason=%s",
+            ws_id, table_id, canonical_file_id, exc.reason_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load the source data file. Please re-upload the file.",
+        ) from exc
+
+
+def _load_authorized_workspace_context(
+    ws_id: str,
+    primary_table: dict[str, Any],
+    primary_table_id: str,
+    jwt: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load and validate workspace tables + relationships via RLS.
+
+    Guarantees:
+      - Only tables with canonical IDs and matching ``workspace_id == ws_id``
+        are returned.
+      - The verified ``primary_table`` is always included.
+      - Only relationships with ``workspace_id == ws_id`` connecting two
+        distinct authorized tables in this workspace (on existing columns)
+        are returned, enriched with ``source_table`` and ``target_table`` names.
+    """
+    try:
+        raw_tables = get_workspace_tables_with_columns(ws_id, jwt)
+        raw_relationships = get_workspace_relationships(ws_id, jwt)
+    except Exception as exc:
+        logger.error(
+            "Workspace catalog/relationship lookup failed ws=%s table=%s err_type=%s",
+            ws_id, primary_table_id, type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load workspace schema metadata. Please try again.",
+        ) from exc
+
+    tables_by_id: dict[str, dict[str, Any]] = {primary_table_id: primary_table}
+    for tbl in raw_tables:
+        if not isinstance(tbl, dict):
+            continue
+        tid = parse_canonical_uuid(tbl.get("id"))
+        tws = parse_canonical_uuid(tbl.get("workspace_id"))
+        tfid = parse_canonical_uuid(tbl.get("file_id"))
+        tname = tbl.get("name")
+        if (
+            tid is None
+            or tws != ws_id
+            or tfid is None
+            or not isinstance(tname, str)
+            or not tname.strip()
+        ):
+            continue
+        if tid != primary_table_id:
+            tables_by_id[tid] = tbl
+
+    authorized_tables = list(tables_by_id.values())
+
+    cols_by_table_id: dict[str, set[str]] = {
+        tid: {
+            col["name"]
+            for col in (tbl.get("columns") or [])
+            if isinstance(col, dict) and isinstance(col.get("name"), str)
+        }
+        for tid, tbl in tables_by_id.items()
+    }
+
+    resolved_relationships: list[dict[str, Any]] = []
+    for rel in raw_relationships:
+        if not isinstance(rel, dict):
+            continue
+        rws = parse_canonical_uuid(rel.get("workspace_id"))
+        src_tid = parse_canonical_uuid(rel.get("source_table_id"))
+        tgt_tid = parse_canonical_uuid(rel.get("target_table_id"))
+        src_col = rel.get("source_column")
+        tgt_col = rel.get("target_column")
+        if (
+            rws != ws_id
+            or src_tid is None
+            or tgt_tid is None
+            or src_tid == tgt_tid
+            or src_tid not in tables_by_id
+            or tgt_tid not in tables_by_id
+            or not isinstance(src_col, str)
+            or not isinstance(tgt_col, str)
+            or src_col not in cols_by_table_id[src_tid]
+            or tgt_col not in cols_by_table_id[tgt_tid]
+        ):
+            continue
+        resolved_relationships.append({
+            **rel,
+            "source_table": tables_by_id[src_tid]["name"],
+            "target_table": tables_by_id[tgt_tid]["name"],
+        })
+
+    return authorized_tables, resolved_relationships
+
+
 # ---------------------------------------------------------------------------
 # Endpoint
 # ---------------------------------------------------------------------------
@@ -114,10 +305,11 @@ async def query_workspace(
     body: QueryRequest,
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
-    """Execute a natural-language query against a workspace table.
+    """Execute a natural-language query against workspace table(s).
 
-    Full pipeline: write-intent check → planner → IR validation →
-    SQL compilation → DuckDB execution.
+    Full pipeline: write-intent check → primary & workspace catalog auth →
+    planner → confidence check → IR validation → join/workspace safety →
+    SQL compilation & SQL safety → authorized Storage fetch → DuckDB execution.
     """
     ws_id = str(workspace_id)
 
@@ -135,7 +327,7 @@ async def query_workspace(
             ),
         )
 
-    # --- Step 1: Look up & verify catalog table + source file (RLS) -------
+    # --- Step 1: Look up & verify primary catalog table + file (RLS) ------
     # Authorization and metadata validation MUST succeed before invoking
     # plan_query or any BYOK LLM call, and before privileged Storage access.
     requested_table_id = parse_canonical_uuid(body.table_id)
@@ -175,93 +367,54 @@ async def query_workspace(
             detail="Source file not found.",
         )
 
-    from app.core.supabase_client import rls_client
-    try:
-        file_resp = (
-            rls_client(current_user.jwt)
-            .table("files")
-            .select("id, workspace_id, filename, content_hash, storage_path, state")
-            .eq("id", canonical_file_id)
-            .eq("workspace_id", ws_id)
-            .maybe_single()
-            .execute()
-        )
-    except Exception as exc:
-        logger.error(
-            "Source file metadata lookup failed ws=%s table=%s file=%s err_type=%s",
-            ws_id, requested_table_id, canonical_file_id, type(exc).__name__,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not load the source data file. Please try again or re-upload the file.",
-        ) from exc
+    authorized_file = _authorize_workspace_file(
+        ws_id,
+        canonical_file_id,
+        current_user.jwt,
+        table_id=requested_table_id,
+    )
 
-    file_row = getattr(file_resp, "data", None) if file_resp is not None else None
-    if not isinstance(file_row, dict):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Source file not found.",
-        )
-
-    returned_file_id = parse_canonical_uuid(file_row.get("id"))
-    returned_file_ws = parse_canonical_uuid(file_row.get("workspace_id"))
-    if returned_file_id != canonical_file_id or returned_file_ws != ws_id:
-        logger.warning(
-            "Source file identity mismatch ws=%s table=%s file=%s",
-            ws_id, requested_table_id, canonical_file_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Source file not found.",
-        )
-
-    if file_row.get("state") != "READY":
-        logger.warning(
-            "Source file not in READY state ws=%s table=%s file=%s",
-            ws_id, requested_table_id, canonical_file_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Source file is not ready for querying.",
-        )
-
-    try:
-        authorized_file = authorize_storage_object(
-            workspace_id=ws_id,
-            file_id=canonical_file_id,
-            storage_path=file_row.get("storage_path"),
-            expected_content_hash=file_row.get("content_hash"),
-            expected_filename=file_row.get("filename"),
-        )
-    except StoragePathValidationError as exc:
-        logger.error(
-            "Invalid source file storage metadata ws=%s table=%s file=%s reason=%s",
-            ws_id, requested_table_id, canonical_file_id, exc.reason_code,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not load the source data file. Please re-upload the file.",
-        ) from exc
+    # --- Step 1.5: Load workspace catalog & relationships (RLS) -----------
+    authorized_workspace_tables, resolved_relationships = _load_authorized_workspace_context(
+        ws_id,
+        table,
+        requested_table_id,
+        current_user.jwt,
+    )
+    other_tables = [
+        t for t in authorized_workspace_tables
+        if parse_canonical_uuid(t.get("id")) != requested_table_id
+    ]
+    tables_by_name: dict[str, dict[str, Any]] = {
+        t["name"]: t for t in authorized_workspace_tables
+    }
 
     table_name = table["name"]
     columns = table.get("columns", [])
-    # source_sheet is the exact Excel sheet name stored at ingestion time.
-    # None for CSV tables. The executor uses this to load the right sheet.
     source_sheet: str | None = table.get("source_sheet")
 
-    # Build column description for the planner prompt
     columns_description = ", ".join(
         f"{col['name']} ({col['data_type']})" for col in columns
     )
 
     # --- Step 2: Plan (NL → IR) -------------------------------------------
     try:
-        ir = plan_query(
-            user_id=current_user.user_id,
-            question=body.question,
-            table_name=table_name,
-            columns_description=columns_description,
-        )
+        if other_tables:
+            ir = plan_query(
+                user_id=current_user.user_id,
+                question=body.question,
+                table_name=table_name,
+                columns_description=columns_description,
+                related_tables=other_tables,
+                relationships=resolved_relationships,
+            )
+        else:
+            ir = plan_query(
+                user_id=current_user.user_id,
+                question=body.question,
+                table_name=table_name,
+                columns_description=columns_description,
+            )
     except LLMProviderError as exc:
         logger.error("Planner failed: %s", exc)
         raise HTTPException(
@@ -275,12 +428,12 @@ async def query_workspace(
             detail=f"Planner produced invalid output: {exc}",
         ) from exc
 
-    # --- Step 3: Confidence check (L5.3) ----------------------------------
-    fallback = check_confidence(ir)
+    # --- Step 3: Confidence check (L5.3 + P2.3.4) -------------------------
+    fallback = check_confidence(ir, relationships=resolved_relationships)
     if fallback is not None:
         return FallbackResponse(**fallback)
 
-    # --- Step 4: Validate IR (L4.1) ---------------------------------------
+    # --- Step 4: Validate IR (L4.1 + P2.3.1) ------------------------------
     # Strip 'confidence' — it's a planner field, not in the IR schema.
     ir_for_validation = {k: v for k, v in ir.items() if k != "confidence"}
     try:
@@ -292,31 +445,120 @@ async def query_workspace(
             detail=f"IR validation error: {exc}",
         ) from exc
 
-    # --- Step 5: Compile IR → SQL (L4.3) ----------------------------------
-    sql = compile_ir(ir)
-
-    # --- Step 6: Fetch source file from Supabase Storage ------------------
+    # --- Step 4.5: Join & workspace isolation safety check (P2.3.3) -------
+    # MUST run before privileged Storage access or DuckDB execution.
+    has_joins = bool(ir_for_validation.get("joins"))
     try:
-        file_bytes = fetch_file(
-            workspace_id=authorized_file.workspace_id,
-            file_id=authorized_file.file_id,
-            storage_path=authorized_file.storage_path,
-            expected_content_hash=authorized_file.content_hash,
-            expected_filename=authorized_file.filename,
+        participating_tables = validate_join_safety(
+            ir_for_validation,
+            workspace_id=ws_id,
+            authorized_tables=authorized_workspace_tables,
+            strict_columns=has_joins,
         )
-    except Exception as exc:
-        logger.error(
-            "Source file fetch failed ws=%s table=%s file=%s err_type=%s",
-            ws_id, requested_table_id, canonical_file_id, type(exc).__name__,
+    except JoinSafetyError as exc:
+        logger.warning(
+            "Join safety rejected ws=%s table=%s reason=%s",
+            ws_id, requested_table_id, exc.reason_code,
         )
+        if exc.reason_code in ("cross_workspace_table", "unauthorized_table"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Query references an unauthorized table outside this workspace.",
+            ) from exc
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not load the source data file. Please try again or re-upload the file.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Join safety validation failed: {exc}",
         ) from exc
 
-    # --- Step 7: Execute (L4.2 safety + L4.3 DuckDB + L4.4 caps) ---------
+    # --- Step 5: Compile IR → SQL (L4.3 + P2.3.2) + SQL safety (L4.2) -----
     try:
-        result = execute_query(sql, file_bytes, source_sheet=source_sheet)
+        sql = compile_ir(
+            ir_for_validation,
+            known_relationships=resolved_relationships if has_joins else None,
+        )
+    except (JoinCompilationError, ValueError) as exc:
+        logger.warning(
+            "IR compilation failed ws=%s table=%s err=%s",
+            ws_id, requested_table_id, exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Query compilation error: {exc}",
+        ) from exc
+
+    try:
+        validate_sql_safety(sql)
+    except SQLSafetyError as exc:
+        logger.error("Safety violation in generated SQL: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Generated SQL failed safety check: {exc}",
+        ) from exc
+
+    # --- Step 6: Authorize & Fetch ALL participating files (SH-1 boundary)
+    authorized_files_by_id: dict[str, AuthorizedStorageObject] = {
+        canonical_file_id: authorized_file,
+    }
+    table_file_ids: dict[str, str] = {}
+    for tname in participating_tables:
+        tbl_meta = tables_by_name[tname]
+        tbl_fid = parse_canonical_uuid(tbl_meta.get("file_id"))
+        tbl_tid = parse_canonical_uuid(tbl_meta.get("id")) or requested_table_id
+        if tbl_fid is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Source file not found.",
+            )
+        if tbl_fid not in authorized_files_by_id:
+            authorized_files_by_id[tbl_fid] = _authorize_workspace_file(
+                ws_id,
+                tbl_fid,
+                current_user.jwt,
+                table_id=tbl_tid,
+            )
+        table_file_ids[tname] = tbl_fid
+
+    # Download each distinct authorized file once through the SH-1 boundary.
+    file_bytes_by_id: dict[str, bytes] = {}
+    for fid in dict.fromkeys(table_file_ids.values()):
+        auth_obj = authorized_files_by_id[fid]
+        try:
+            file_bytes_by_id[fid] = fetch_file(
+                workspace_id=auth_obj.workspace_id,
+                file_id=auth_obj.file_id,
+                storage_path=auth_obj.storage_path,
+                expected_content_hash=auth_obj.content_hash,
+                expected_filename=auth_obj.filename,
+            )
+        except Exception as exc:
+            logger.error(
+                "Source file fetch failed ws=%s table=%s file=%s err_type=%s",
+                ws_id, requested_table_id, fid, type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Could not load the source data file. Please try again or re-upload the file.",
+            ) from exc
+
+    table_sources: dict[str, TableSource] = {
+        tname: TableSource(
+            file_bytes=file_bytes_by_id[table_file_ids[tname]],
+            source_sheet=tables_by_name[tname].get("source_sheet"),
+        )
+        for tname in participating_tables
+    }
+
+    # --- Step 7: Execute (L4.2 safety + L4.3/P2.3.2 DuckDB + L4.4 caps) --
+    try:
+        if has_joins:
+            result = execute_multi_table_query(sql, table_sources)
+        else:
+            primary_src = table_sources[participating_tables[0]]
+            result = execute_query(
+                sql,
+                primary_src.file_bytes,
+                source_sheet=primary_src.source_sheet,
+            )
     except (FileLoadError, OSError, duckdb.IOException) as exc:
         # File I/O / parse failure — the LLM cannot fix these, so never invoke
         # the repair loop. Log safe structured metadata only and return a
@@ -344,15 +586,38 @@ async def query_workspace(
         # --- Step 8: Repair attempt (L6.1) — genuine SQL errors only ------
         logger.warning("Execution failed, attempting repair: %s", exec_err)
         try:
-            repaired = attempt_repair(
-                user_id=current_user.user_id,
-                original_ir=ir,
-                original_sql=sql,
-                error_message=str(exec_err),
-                columns_description=columns_description,
-                file_bytes=file_bytes,
-                source_sheet=source_sheet,
-            )
+            if has_joins:
+                repair_cols_desc = "; ".join(
+                    f"{tname}("
+                    + ", ".join(
+                        f"{c['name']} ({c['data_type']})"
+                        for c in (tables_by_name[tname].get("columns") or [])
+                    )
+                    + ")"
+                    for tname in participating_tables
+                )
+                repaired = attempt_repair(
+                    user_id=current_user.user_id,
+                    original_ir=ir,
+                    original_sql=sql,
+                    error_message=str(exec_err),
+                    columns_description=repair_cols_desc,
+                    workspace_id=ws_id,
+                    authorized_tables=authorized_workspace_tables,
+                    table_sources=table_sources,
+                    known_relationships=resolved_relationships,
+                )
+            else:
+                primary_src = table_sources[participating_tables[0]]
+                repaired = attempt_repair(
+                    user_id=current_user.user_id,
+                    original_ir=ir,
+                    original_sql=sql,
+                    error_message=str(exec_err),
+                    columns_description=columns_description,
+                    file_bytes=primary_src.file_bytes,
+                    source_sheet=primary_src.source_sheet,
+                )
             return QueryResponse(
                 columns=repaired["columns"],
                 rows=repaired["rows"],

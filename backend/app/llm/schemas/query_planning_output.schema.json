@@ -15,6 +15,22 @@
     "source": {
       "type": "string"
     },
+    "joins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["left", "right", "left_column", "right_column", "join_type"],
+        "properties": {
+          "left": { "type": "string" },
+          "right": { "type": "string" },
+          "left_column": { "type": "string" },
+          "right_column": { "type": "string" },
+          "join_type": { "type": "string", "enum": ["inner", "left"] },
+          "relationship_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        },
+        "additionalProperties": false
+      }
+    },
     "operation": {
       "type": "string",
       "enum": ["aggregation", "filter", "lookup", "preview"]

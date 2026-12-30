@@ -516,7 +516,21 @@ class TestQueryStorageRetrievalHardening:
             "storage_path": expected_path,
             "state": "READY",
         }
-        mock_rls = _build_rls_file_mock(file_row)
+        files_table_mock = MagicMock()
+        (
+            files_table_mock
+            .select.return_value
+            .eq.return_value
+            .eq.return_value
+            .maybe_single.return_value
+            .execute.return_value
+        ).data = file_row
+        other_table_mock = MagicMock()
+        other_table_mock.select.return_value.eq.return_value.order.return_value.execute.return_value.data = []
+        other_table_mock.select.return_value.eq.return_value.execute.return_value.data = []
+
+        mock_rls = MagicMock()
+        mock_rls.table.side_effect = lambda tbl: files_table_mock if tbl == "files" else other_table_mock
 
         with (
             patch("app.api.query.get_table_with_columns", return_value=table_row),
@@ -540,13 +554,14 @@ class TestQueryStorageRetrievalHardening:
 
         assert resp.status_code == 200
         assert resp.json()["rows"] == [[350]]
-        # Verify RLS files lookup selected required columns and filtered by BOTH id and workspace_id
-        mock_rls.table.assert_called_once_with("files")
-        select_arg = mock_rls.table.return_value.select.call_args.args[0]
+        # Verify RLS files lookup happened once, selected required columns, and filtered by BOTH id and workspace_id
+        files_calls = [c for c in mock_rls.table.call_args_list if c.args == ("files",)]
+        assert len(files_calls) == 1
+        select_arg = files_table_mock.select.call_args.args[0]
         for col in ("id", "workspace_id", "filename", "content_hash", "storage_path", "state"):
             assert col in select_arg
-        first_eq = mock_rls.table.return_value.select.return_value.eq.call_args.args
-        second_eq = mock_rls.table.return_value.select.return_value.eq.return_value.eq.call_args.args
+        first_eq = files_table_mock.select.return_value.eq.call_args.args
+        second_eq = files_table_mock.select.return_value.eq.return_value.eq.call_args.args
         assert {first_eq, second_eq} == {("id", file_id), ("workspace_id", ws_id)}
 
         mock_fetch.assert_called_once_with(

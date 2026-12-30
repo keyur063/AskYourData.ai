@@ -1,5 +1,6 @@
 """
-Query repair — L6.1 (Session 6).
+Query repair — L6.1 (Session 6); extended in P2.3 to preserve workspace
+join safety and multi-table execution bounds during bounded repair.
 
 On DuckDB execution error, sends the error + original IR back to the LLM
 for one repair attempt (capped by settings.max_query_repair_attempts).
@@ -9,6 +10,7 @@ both the original and repair error for a clear user-facing message.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 from typing import Any
 
@@ -18,11 +20,18 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.execution.duckdb_backend import (
     compile_ir,
+    execute_multi_table_query,
     execute_query,
     ComplexityCapError,
     FileLoadError,
+    JoinCompilationError,
+    TableSource,
 )
-from app.execution.safety_validator import SQLSafetyError
+from app.execution.safety_validator import (
+    JoinSafetyError,
+    SQLSafetyError,
+    validate_join_safety,
+)
 from app.ir.validator import validate_ir, IRValidationError
 from app.llm.adapters.groq_adapter import GroqAdapter
 from app.llm.provider_interface import LLMProviderError, LLMValidationError
@@ -57,9 +66,10 @@ Rules:
 2. Keep ir_version "1.2" and kind "structured".
 3. Fix the specific error described below. Common fixes:
    - Wrong column name → use the correct name from the column list.
+   - Ambiguous column in a join → qualify as "table_name.column_name".
    - Invalid aggregation on a text column → remove the metric or change column.
    - Missing GROUP BY → add the appropriate group_by columns.
-4. Do NOT change the intent of the original query — only fix the error.
+4. Do NOT change the intent of the original query or reference tables outside the provided schema.
 5. Set confidence to reflect how sure you are the fix is correct.
 """
 
@@ -70,8 +80,13 @@ def attempt_repair(
     original_sql: str,
     error_message: str,
     columns_description: str,
-    file_bytes: bytes,
+    file_bytes: bytes | None = None,
     source_sheet: str | None = None,
+    *,
+    workspace_id: str | None = None,
+    authorized_tables: Sequence[Mapping[str, Any]] | None = None,
+    table_sources: Mapping[str, TableSource] | None = None,
+    known_relationships: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Attempt to repair a failed query IR via one LLM call.
 
@@ -81,8 +96,13 @@ def attempt_repair(
         original_sql: The compiled SQL that failed.
         error_message: The DuckDB error message.
         columns_description: Column metadata for context.
-        file_bytes: Raw file bytes (.csv or .xlsx) for re-execution after repair.
+        file_bytes: Raw file bytes (.csv or .xlsx) for single-table re-execution.
         source_sheet: Exact Excel sheet name (None for CSV tables).
+        workspace_id: Authenticated workspace UUID (for join safety re-validation).
+        authorized_tables: Authorized workspace catalog tables for join safety.
+        table_sources: Already-authorized in-memory TableSources for multi-table
+            re-execution (repair may only access tables already authorized here).
+        known_relationships: Authorized workspace relationships for confidence checks.
 
     Returns:
         A dict with ``{"columns": ..., "rows": ..., "sql": ..., "ir": ...,
@@ -139,11 +159,69 @@ def attempt_repair(
             logger.warning("Repaired IR invalid on attempt %d: %s", attempt, exc)
             continue
 
-        # Compile and execute
-        repaired_sql = compile_ir(repaired_ir)
+        repaired_has_joins = bool(repaired_ir.get("joins"))
 
+        # Re-enforce workspace & catalog join safety on repaired IR
+        participating_tables: list[str] | None = None
+        if workspace_id is not None and authorized_tables is not None:
+            try:
+                participating_tables = validate_join_safety(
+                    ir_for_validation,
+                    workspace_id=workspace_id,
+                    authorized_tables=authorized_tables,
+                    strict_columns=repaired_has_joins,
+                )
+            except JoinSafetyError as exc:
+                last_error = f"Repaired IR failed workspace/join safety: {exc}"
+                logger.warning("Repaired IR failed join safety on attempt %d: %s", attempt, exc)
+                continue
+
+        # Compile
         try:
-            result = execute_query(repaired_sql, file_bytes, source_sheet=source_sheet)
+            repaired_sql = compile_ir(
+                ir_for_validation,
+                known_relationships=known_relationships,
+            )
+        except (JoinCompilationError, ValueError) as exc:
+            last_error = f"Repaired IR failed compilation: {exc}"
+            logger.warning("Repaired IR failed compilation on attempt %d: %s", attempt, exc)
+            continue
+
+        # Execute (multi-table only against already-authorized table_sources)
+        try:
+            if repaired_has_joins:
+                if not table_sources:
+                    last_error = "Repaired multi-table query has no authorized table sources."
+                    continue
+                needed_tables = participating_tables or (
+                    [repaired_ir["source"]] + [j["right"] for j in repaired_ir["joins"]]
+                )
+                missing = [t for t in needed_tables if t not in table_sources]
+                if missing:
+                    last_error = (
+                        f"Repaired query referenced table(s) not authorized for this request: {missing}"
+                    )
+                    logger.warning("Repaired query referenced non-loaded table(s) on attempt %d", attempt)
+                    continue
+                scoped_sources = {t: table_sources[t] for t in needed_tables}
+                result = execute_multi_table_query(repaired_sql, scoped_sources)
+            else:
+                if table_sources and repaired_ir["source"] in table_sources:
+                    src = table_sources[repaired_ir["source"]]
+                    result = execute_query(
+                        repaired_sql,
+                        src.file_bytes,
+                        source_sheet=src.source_sheet,
+                    )
+                elif file_bytes is not None:
+                    result = execute_query(
+                        repaired_sql,
+                        file_bytes,
+                        source_sheet=source_sheet,
+                    )
+                else:
+                    last_error = "Repaired single-table query has no authorized file bytes."
+                    continue
         except (FileLoadError, OSError, duckdb.IOException):
             # Never loop on file-loading / I/O errors; propagate to caller.
             raise

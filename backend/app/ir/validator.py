@@ -1,15 +1,16 @@
 """
 IR validator — validates LLM planner output against schemas/query-ir.schema.json.
 
-Implemented in ticket L4.1 (Session 4).
+Implemented in ticket L4.1 (Session 4); updated in P2.3.1 to enable
+structured multi-table joins while preserving the ``needs_clarification``
+and ``raw_sql`` guards.
 
-For lean scope: validates structured kind only (no joins array, no raw_sql).
-The schema itself (schemas/query-ir.schema.json) is never modified — we're
-just not exercising its full surface yet.
+The schema itself (schemas/query-ir.schema.json) is never modified.
 """
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -51,13 +52,68 @@ class IRValidationError(Exception):
 # Public API
 # ---------------------------------------------------------------------------
 
+def _validate_joins_structure(source: str, joins: list[dict[str, Any]]) -> None:
+    """Validate structural invariants on a structured query's ``joins`` array.
+
+    JSON Schema validates field presence, types, ``join_type`` enum, and
+    ``relationship_confidence`` bounds. This check additionally rejects
+    semantically malformed or unsupported joins that the schema allows:
+      - blank / whitespace-only table or column names
+      - non-finite ``relationship_confidence`` values (NaN / Inf)
+      - self-joins (``left == right``)
+      - duplicate table bindings (joining a table already in the FROM/JOIN tree)
+      - disconnected joins (``left`` not yet bound to ``source`` or a prior join)
+    """
+    connected_tables: set[str] = {source}
+
+    for idx, join in enumerate(joins):
+        for field in ("left", "right", "left_column", "right_column"):
+            val = join.get(field)
+            if not isinstance(val, str) or not val.strip():
+                raise IRValidationError(
+                    f"IR join[{idx}] has blank or invalid '{field}'."
+                )
+
+        left = join["left"]
+        right = join["right"]
+
+        rel_conf = join.get("relationship_confidence")
+        if rel_conf is not None and (
+            isinstance(rel_conf, bool) or not math.isfinite(float(rel_conf))
+        ):
+            raise IRValidationError(
+                f"IR join[{idx}] has non-finite 'relationship_confidence'."
+            )
+
+        if left == right:
+            raise IRValidationError(
+                f"IR join[{idx}] is an unsupported self-join on table '{left}'."
+            )
+
+        if left not in connected_tables:
+            raise IRValidationError(
+                f"IR join[{idx}] is disconnected: left table '{left}' is not "
+                f"the query source '{source}' or a previously joined table."
+            )
+
+        if right in connected_tables:
+            raise IRValidationError(
+                f"IR join[{idx}] references duplicate right table '{right}' "
+                "which is already part of the query."
+            )
+
+        connected_tables.add(right)
+
+
 def validate_ir(ir_dict: dict[str, Any]) -> None:
     """Validate an IR dict against schemas/query-ir.schema.json.
 
-    For lean scope this additionally enforces:
-      - ``kind`` must be ``"structured"`` (no ``needs_clarification``
-        or ``raw_sql`` — those are full-spec features).
-      - ``joins`` array must be absent or empty (single-table only).
+    Enforces:
+      - ``kind`` must be ``"structured"`` (``needs_clarification`` and
+        ``raw_sql`` remain disabled).
+      - JSON Schema validation against ``structuredQuery`` (including ``joins``).
+      - Structural join validation (non-blank identifiers, connected join graph,
+        no self-joins, no duplicate joined tables).
 
     Raises:
         IRValidationError: on any validation failure, with a human-readable
@@ -89,7 +145,7 @@ def validate_ir(ir_dict: dict[str, Any]) -> None:
             f"Invalid kind '{kind}' — must be one of: {sorted(_VALID_KINDS)}."
         )
 
-    # -- Lean-scope guard: only structured kind is supported ---------------
+    # -- Guard: only structured kind is supported --------------------------
     if kind != "structured":
         raise IRValidationError(
             f"Lean scope only supports kind='structured', got kind='{kind}'. "
@@ -120,11 +176,11 @@ def validate_ir(ir_dict: dict[str, Any]) -> None:
             "IR failed JSON Schema validation:\n" + "\n".join(messages)
         )
 
-    # -- Lean-scope guard: no joins ----------------------------------------
+    # -- Stage 3: semantic / structural checks -----------------------------
+    source = ir_dict.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise IRValidationError("IR 'source' must be a non-empty table name.")
+
     joins = ir_dict.get("joins")
     if joins:
-        raise IRValidationError(
-            f"Lean scope supports single-table queries only — "
-            f"received {len(joins)} join(s). Multi-table queries are "
-            "deferred to the full spec."
-        )
+        _validate_joins_structure(source, joins)
