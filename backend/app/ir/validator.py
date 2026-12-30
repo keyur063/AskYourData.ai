@@ -16,6 +16,8 @@ from typing import Any
 
 import jsonschema
 
+from app.core.config import settings
+
 # ---------------------------------------------------------------------------
 # Schema loading (once, at import time)
 # ---------------------------------------------------------------------------
@@ -58,12 +60,20 @@ def _validate_joins_structure(source: str, joins: list[dict[str, Any]]) -> None:
     JSON Schema validates field presence, types, ``join_type`` enum, and
     ``relationship_confidence`` bounds. This check additionally rejects
     semantically malformed or unsupported joins that the schema allows:
+      - exceeding the configured maximum join count (`settings.max_query_joins`)
       - blank / whitespace-only table or column names
       - non-finite ``relationship_confidence`` values (NaN / Inf)
       - self-joins (``left == right``)
       - duplicate table bindings (joining a table already in the FROM/JOIN tree)
       - disconnected joins (``left`` not yet bound to ``source`` or a prior join)
     """
+    max_joins = settings.max_query_joins
+    if len(joins) > max_joins:
+        raise IRValidationError(
+            f"Query contains {len(joins)} joins, which exceeds the maximum "
+            f"allowed limit of {max_joins} joins."
+        )
+
     connected_tables: set[str] = {source}
 
     for idx, join in enumerate(joins):

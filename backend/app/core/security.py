@@ -25,10 +25,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.logging import get_logger
+from app.core.rate_limit import check_auth_ip_rate_limit, record_auth_failure
 from app.core.supabase_client import service_client
 
 logger = get_logger(__name__)
@@ -43,14 +45,31 @@ class CurrentUser:
     jwt: str      # raw token — pass to rls_client() for RLS-enforced reads
 
 
+def _verify_jwt_sync(token: str) -> str:
+    """Synchronously verify a Supabase JWT and return its user_id."""
+    response = service_client().auth.get_user(token)
+    user = response.user
+    if user is None:
+        raise ValueError("No user in response")
+    return str(user.id)
+
+
 async def require_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> CurrentUser:
     """
     FastAPI dependency — resolves to a verified CurrentUser.
-    Raises 401 if the token is absent, malformed, or rejected by Supabase.
+
+    Enforces per-IP pre-authentication / invalid-authentication rate limiting
+    before contacting Supabase Auth, offloads synchronous Supabase verification
+    to a worker threadpool so the event loop stays non-blocking, and raises 401
+    for missing, malformed, or expired tokens (or 429 on excessive failures).
     """
+    client_ip = check_auth_ip_rate_limit(request)
+
     if credentials is None:
+        record_auth_failure(client_ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authorization header missing.",
@@ -59,14 +78,14 @@ async def require_user(
 
     token = credentials.credentials
     try:
-        # Calls GET /auth/v1/user — Supabase rejects expired/tampered tokens.
-        response = service_client().auth.get_user(token)
-        user = response.user
-        if user is None:
-            raise ValueError("No user in response")
-        return CurrentUser(user_id=str(user.id), jwt=token)
+        # Calls GET /auth/v1/user off the event loop — Supabase rejects expired/tampered tokens.
+        user_id = await run_in_threadpool(_verify_jwt_sync, token)
+        return CurrentUser(user_id=user_id, jwt=token)
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.warning("JWT verification failed: %s", exc)
+        logger.warning("JWT verification failed err_type=%s", type(exc).__name__)
+        record_auth_failure(client_ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token.",

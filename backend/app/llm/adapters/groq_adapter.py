@@ -18,7 +18,7 @@ import json
 from typing import Any
 
 import jsonschema
-from openai import OpenAI, APIConnectionError, APIStatusError
+from openai import OpenAI, APIConnectionError, APIStatusError, APITimeoutError
 
 from app.core.config import settings
 from app.core.logging import get_logger
@@ -62,10 +62,12 @@ class GroqAdapter(LLMProvider):
         api_key, model_override = fetch_key_for_llm(user_id)
         model = model_override or _DEFAULT_MODEL
 
-        # --- Build OpenAI client pointed at Groq -------------------------
+        # --- Build OpenAI client pointed at Groq (bounded timeout/retries) -
         client = OpenAI(
             api_key=api_key,
             base_url=settings.groq_base_url,
+            timeout=settings.groq_timeout_seconds,
+            max_retries=settings.groq_max_retries,
         )
 
         # --- Build request kwargs ----------------------------------------
@@ -73,6 +75,7 @@ class GroqAdapter(LLMProvider):
             "model": model,
             "messages": messages,
             "temperature": 0,  # deterministic for structured output
+            "max_tokens": settings.groq_max_output_tokens,
         }
         if output_schema is not None:
             kwargs["response_format"] = {"type": "json_object"}
@@ -80,23 +83,49 @@ class GroqAdapter(LLMProvider):
         # --- Call Groq API ------------------------------------------------
         try:
             completion = client.chat.completions.create(**kwargs)
-        except APIConnectionError as exc:
-            logger.error("Groq connection error for user=%s: %s", user_id, exc)
+        except APITimeoutError as exc:
+            logger.error(
+                "Groq request timed out user=%s purpose=%s timeout=%ss",
+                user_id, purpose, settings.groq_timeout_seconds,
+            )
             raise LLMProviderError(
-                f"Could not connect to Groq API: {exc}"
+                "LLM provider request timed out. Please try again."
+            ) from exc
+        except APIConnectionError as exc:
+            logger.error(
+                "Groq connection error user=%s purpose=%s err_type=%s",
+                user_id, purpose, type(exc).__name__,
+            )
+            raise LLMProviderError(
+                "Could not connect to Groq API. Please try again."
             ) from exc
         except APIStatusError as exc:
             logger.error(
-                "Groq API error for user=%s: status=%s body=%s",
-                user_id, exc.status_code, exc.body,
+                "Groq API error user=%s purpose=%s status=%s",
+                user_id, purpose, exc.status_code,
             )
+            if exc.status_code == 401:
+                raise LLMProviderError(
+                    "Groq API key was rejected by the provider. Please check your key in Settings."
+                ) from exc
+            if exc.status_code == 429:
+                raise LLMProviderError(
+                    "Groq API rate limit reached. Please retry shortly."
+                ) from exc
             raise LLMProviderError(
-                f"Groq API returned status {exc.status_code}: {exc.message}"
+                f"Groq API returned HTTP status {exc.status_code}."
             ) from exc
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
 
         # --- Extract response --------------------------------------------
+        if not getattr(completion, "choices", None):
+            raise LLMValidationError("Groq returned an empty response.")
         choice = completion.choices[0]
         raw_text = choice.message.content or ""
+        finish_reason = getattr(choice, "finish_reason", None)
 
         # --- Log usage ---------------------------------------------------
         usage = completion.usage
@@ -105,9 +134,9 @@ class GroqAdapter(LLMProvider):
 
         logger.info(
             "LLM call: purpose=%s model=%s user=%s "
-            "input_tokens=%d output_tokens=%d",
+            "input_tokens=%d output_tokens=%d finish_reason=%s",
             purpose, model, user_id,
-            input_tokens, output_tokens,
+            input_tokens, output_tokens, finish_reason,
         )
 
         # Log to llm_usage table (best-effort — don't fail the request).
@@ -125,7 +154,10 @@ class GroqAdapter(LLMProvider):
                     output_tokens=output_tokens,
                 )
             except Exception as exc:
-                logger.warning("Failed to log llm_usage: %s", exc)
+                logger.warning(
+                    "Failed to log llm_usage user=%s purpose=%s err_type=%s",
+                    user_id, purpose, type(exc).__name__,
+                )
         else:
             logger.debug(
                 "Skipping llm_usage DB insert because workspace_id was not provided (purpose=%s user=%s)",
@@ -139,8 +171,12 @@ class GroqAdapter(LLMProvider):
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError as exc:
+            if finish_reason == "length":
+                raise LLMValidationError(
+                    "Groq returned non-JSON response (output token limit reached)."
+                ) from exc
             raise LLMValidationError(
-                f"Groq returned non-JSON response: {raw_text[:200]}"
+                "Groq returned non-JSON response."
             ) from exc
 
         try:

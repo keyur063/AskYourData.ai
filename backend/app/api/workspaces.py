@@ -23,7 +23,9 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
+from app.core.config import settings
 from app.core.logging import get_logger
+from app.core.rate_limit import enforce_user_limit
 from app.core.security import CurrentUser, require_user
 from app.core.supabase_client import rls_client, service_client
 
@@ -51,7 +53,7 @@ class WorkspaceOut(BaseModel):
 # ---------------------------------------------------------------------------
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=WorkspaceOut)
-async def create_workspace(
+def create_workspace(
     body: WorkspaceCreate,
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
@@ -59,6 +61,11 @@ async def create_workspace(
     Create a new workspace.
     The calling user becomes the owner automatically (DB trigger).
     """
+    enforce_user_limit(
+        "mutation",
+        current_user.user_id,
+        settings.rate_limit_mutations_per_minute,
+    )
     try:
         result = (
             service_client()
@@ -67,7 +74,10 @@ async def create_workspace(
             .execute()
         )
     except Exception as exc:
-        logger.error("create_workspace failed user=%s err=%s", current_user.user_id, exc)
+        logger.error(
+            "create_workspace failed user=%s err_type=%s",
+            current_user.user_id, type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create workspace.",
@@ -85,7 +95,7 @@ async def create_workspace(
 
 
 @router.get("", response_model=list[WorkspaceOut])
-async def list_workspaces(
+def list_workspaces(
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
     """
@@ -101,7 +111,10 @@ async def list_workspaces(
             .execute()
         )
     except Exception as exc:
-        logger.error("list_workspaces failed user=%s err=%s", current_user.user_id, exc)
+        logger.error(
+            "list_workspaces failed user=%s err_type=%s",
+            current_user.user_id, type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to list workspaces.",

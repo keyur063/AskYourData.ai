@@ -119,6 +119,17 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.supabase_client import rls_client, service_client
 from app.ingestion.excel_parser import _sheet_to_dataframe
+from app.ingestion.excel_safety import (
+    ExcelLimits,
+    ExcelValidationError,
+    open_validated_workbook,
+    validate_excel_bytes,
+)
+from app.ingestion.parser import (
+    CSVValidationError,
+    decode_csv_bytes,
+    validate_csv_header_columns,
+)
 from app.ingestion.storage import (
     StoragePathValidationError,
     fetch_file,
@@ -1265,27 +1276,29 @@ def _preflight_excel_zip(
     *,
     max_uncompressed_bytes: int = MAX_EXCEL_UNCOMPRESSED_BYTES,
     max_entries: int = MAX_EXCEL_ZIP_ENTRIES,
+    max_cells: int = MAX_EXCEL_WORKSHEET_CELLS,
 ) -> tuple[bool, str | None]:
-    """Inspect `.xlsx` ZIP central-directory metadata before `openpyxl.load_workbook`.
+    """Validate `.xlsx` archive & worksheet XML using shared bounded Excel safety.
 
-    Prevents obvious XML/ZIP-bomb decompression blowups without introducing new
-    dependencies. Note that ZIP header sizes are declared metadata; actual
-    `openpyxl` Python object memory within the cap remains larger than raw XML.
+    Checks ZIP entry count, declared AND actual stream-decompressed bytes,
+    worksheet dimensions, actual cell counts, and merged-cell expansion BEFORE
+    `openpyxl.load_workbook` materializes any cell objects.
     """
+    base_limits = ExcelLimits.from_settings()
+    limits = ExcelLimits(
+        max_zip_entries=max_entries,
+        max_uncompressed_bytes=max_uncompressed_bytes,
+        max_sheets=base_limits.max_sheets,
+        max_rows=base_limits.max_rows,
+        max_columns=base_limits.max_columns,
+        max_cells=max_cells,
+        max_merged_ranges=base_limits.max_merged_ranges,
+        max_merged_cells=base_limits.max_merged_cells,
+    )
     try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-            infos = zf.infolist()
-            if len(infos) > max_entries:
-                return False, "zip_entry_count_exceeded"
-            total_uncompressed = 0
-            for info in infos:
-                if info.file_size < 0:
-                    return False, "invalid_zip_entry_size"
-                total_uncompressed += info.file_size
-                if total_uncompressed > max_uncompressed_bytes:
-                    return False, "zip_uncompressed_size_exceeded"
-    except zipfile.BadZipFile:
-        return False, "invalid_zip_archive"
+        validate_excel_bytes(raw_bytes, limits=limits)
+    except ExcelValidationError as exc:
+        return False, exc.reason_code
     except Exception:
         return False, "zip_preflight_failed"
     return True, None
@@ -1299,32 +1312,20 @@ def _parse_bounded_csv_columns(
 ) -> tuple[pd.DataFrame | None, bool]:
     """Parse only `needed_columns` from CSV bytes up to `max_complete_rows + 1` rows.
 
+    Enforces `settings.max_csv_columns` BEFORE invoking `pd.read_csv`.
     Returns `(dataframe, was_row_truncated)`. Returns `(None, False)` on
-    format mismatch or missing columns without raising raw cell values.
+    format mismatch, width limit violation, or missing columns without raising
+    raw cell values.
     """
-    if raw_bytes[:4] == b"PK\x03\x04":
-        # Guard against binary .xlsx bytes lacking source_sheet metadata.
-        return None, False
-
-    text: str | None = None
-    for encoding in ("utf-8", "latin-1"):
-        try:
-            text = raw_bytes.decode(encoding)
-            break
-        except (UnicodeDecodeError, ValueError):
-            continue
-    if text is None:
-        return None, False
-
-    header_df = pd.read_csv(io.StringIO(text), nrows=0)
-    raw_headers = list(header_df.columns)
-    if not raw_headers:
+    try:
+        text = decode_csv_bytes(raw_bytes)
+        raw_headers = validate_csv_header_columns(text)
+    except CSVValidationError:
         return None, False
 
     selected_indices: list[int] = []
     seen_stripped: set[str] = set()
-    for col_idx, raw_col in enumerate(raw_headers):
-        stripped = str(raw_col).strip()
+    for col_idx, stripped in enumerate(raw_headers):
         if stripped in needed_columns and stripped not in seen_stripped:
             selected_indices.append(col_idx)
             seen_stripped.add(stripped)
@@ -1580,29 +1581,23 @@ def _load_candidate_table_dataframes(
 
         # 2. Excel tables (`source_sheet` holds exact original worksheet name)
         if excel_tables:
-            zip_ok, zip_reason = _preflight_excel_zip(
-                raw_bytes,
+            base_limits = ExcelLimits.from_settings()
+            excel_limits = ExcelLimits(
+                max_zip_entries=max_excel_zip_entries,
                 max_uncompressed_bytes=max_excel_uncompressed_bytes,
-                max_entries=max_excel_zip_entries,
+                max_sheets=base_limits.max_sheets,
+                max_rows=base_limits.max_rows,
+                max_columns=base_limits.max_columns,
+                max_cells=max_excel_cells,
+                max_merged_ranges=base_limits.max_merged_ranges,
+                max_merged_cells=base_limits.max_merged_cells,
             )
-            if not zip_ok:
-                logger.warning(
-                    "Excel ZIP preflight skipped file=%s ws=%s reason=%s; candidates stay inconclusive.",
-                    fid, ws_id, zip_reason,
-                )
-                wb = None
-            else:
-                try:
-                    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
-                except Exception as exc:
-                    logger.warning(
-                        "Excel open failed during overlap check file=%s ws=%s err_type=%s.",
-                        fid, ws_id, type(exc).__name__,
-                    )
-                    wb = None
-
-            if wb is not None:
-                try:
+            try:
+                with open_validated_workbook(
+                    raw_bytes,
+                    limits=excel_limits,
+                    loader=openpyxl.load_workbook,
+                ) as wb:
                     parsed_sheets: dict[str, pd.DataFrame | None] = {}
                     for tbl in excel_tables:
                         tid = str(tbl.id)
@@ -1624,15 +1619,17 @@ def _load_candidate_table_dataframes(
                             ws = wb[sheet_name]
                             if ws.sheet_state != "visible":
                                 parsed_sheets[sheet_name] = None
-                            elif (ws.max_row or 0) * (ws.max_column or 0) > max_excel_cells:
-                                logger.warning(
-                                    "Skipping Excel sheet in file=%s table=%s ws=%s exceeding cell cap (%d).",
-                                    fid, tid, ws_id, max_excel_cells,
-                                )
-                                parsed_sheets[sheet_name] = None
                             else:
                                 try:
-                                    parsed_sheets[sheet_name] = _sheet_to_dataframe(ws, sheet_name)
+                                    parsed_sheets[sheet_name] = _sheet_to_dataframe(
+                                        ws, sheet_name, limits=excel_limits
+                                    )
+                                except ExcelValidationError as exc:
+                                    logger.warning(
+                                        "Excel sheet validation skipped file=%s table=%s ws=%s reason=%s.",
+                                        fid, tid, ws_id, exc.reason_code,
+                                    )
+                                    parsed_sheets[sheet_name] = None
                                 except Exception as exc:
                                     logger.warning(
                                         "Excel sheet parse failed file=%s table=%s ws=%s err_type=%s.",
@@ -1656,8 +1653,16 @@ def _load_candidate_table_dataframes(
                                 if c in needed_cols_by_table.get(tid, set())
                             ]
                             loaded_dfs[tid] = sheet_df[keep_cols].copy()
-                finally:
-                    wb.close()
+            except ExcelValidationError as exc:
+                logger.warning(
+                    "Excel validation skipped file=%s ws=%s reason=%s; candidates stay inconclusive.",
+                    fid, ws_id, exc.reason_code,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Excel open failed during overlap check file=%s ws=%s err_type=%s.",
+                    fid, ws_id, type(exc).__name__,
+                )
 
     return loaded_dfs, frozenset(truncated_tables)
 

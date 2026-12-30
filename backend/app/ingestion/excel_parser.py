@@ -19,7 +19,6 @@ Column name normalisation (same rules as CSV parser):
 """
 from __future__ import annotations
 
-import io
 import re
 from typing import Any
 
@@ -28,6 +27,12 @@ import pandas as pd
 from fastapi import HTTPException, status
 
 from app.core.logging import get_logger
+from app.ingestion.excel_safety import (
+    ExcelLimits,
+    ExcelValidationError,
+    open_validated_workbook,
+    validate_worksheet_bounds,
+)
 
 logger = get_logger(__name__)
 
@@ -74,12 +79,19 @@ def _find_header_row(ws: "openpyxl.worksheet.worksheet.Worksheet") -> int:
 def _sheet_to_dataframe(
     ws: "openpyxl.worksheet.worksheet.Worksheet",
     sheet_name: str,
+    *,
+    limits: ExcelLimits | None = None,
 ) -> pd.DataFrame | None:
     """Convert a single openpyxl worksheet to a DataFrame.
 
     Returns None if the sheet has no usable data.
+    Enforces bounded worksheet dimensions, cell counts, and merged-cell
+    expansion BEFORE unmerging or row materialization.
     Handles merged cells, merged title banners, offset headers, and unnamed columns.
     """
+    lim = limits or ExcelLimits.from_settings()
+    validate_worksheet_bounds(ws, limits=lim)
+
     # Un-merge cells: openpyxl keeps only the top-left value of a merged
     # range; the rest are empty. We copy the top-left value to every cell
     # in each merged range before reading, so forward-fill works correctly
@@ -99,8 +111,31 @@ def _sheet_to_dataframe(
     # Find the real header row (skips blank leading rows and single-value title banners).
     header_row_idx = _find_header_row(ws)
 
-    # Read all rows from the worksheet into a list of lists.
-    all_rows = list(ws.iter_rows(values_only=True))
+    # Bounded row materialization — never rely solely on worksheet dimensions.
+    all_rows: list[tuple[Any, ...]] = []
+    cells_read = 0
+    for row_tuple in ws.iter_rows(values_only=True):
+        if len(all_rows) >= lim.max_rows:
+            raise ExcelValidationError(
+                f"Excel worksheet exceeds maximum allowed rows ({lim.max_rows:,}).",
+                reason_code="worksheet_rows_exceeded",
+                is_limit_exceeded=True,
+            )
+        if len(row_tuple) > lim.max_columns:
+            raise ExcelValidationError(
+                f"Excel worksheet exceeds maximum allowed columns ({lim.max_columns:,}).",
+                reason_code="worksheet_columns_exceeded",
+                is_limit_exceeded=True,
+            )
+        cells_read += len(row_tuple)
+        if cells_read > lim.max_cells:
+            raise ExcelValidationError(
+                f"Excel worksheet exceeds maximum allowed cell count ({lim.max_cells:,}).",
+                reason_code="worksheet_cells_exceeded",
+                is_limit_exceeded=True,
+            )
+        all_rows.append(row_tuple)
+
     if not all_rows:
         logger.warning("Sheet '%s' is completely empty — skipping.", sheet_name)
         return None
@@ -168,44 +203,59 @@ def _sheet_to_dataframe(
     return df
 
 
-def parse_excel(raw: bytes) -> list[tuple[str, pd.DataFrame]]:
+def parse_excel(
+    raw: bytes,
+    *,
+    limits: ExcelLimits | None = None,
+) -> list[tuple[str, pd.DataFrame]]:
     """Parse raw Excel (.xlsx) bytes into a list of (sheet_name, DataFrame) pairs.
 
     Only visible, non-blank sheets are returned. Hidden sheets are silently
     skipped (logged at INFO). Blank sheets are also skipped (logged at WARNING).
+    Enforces shared bounded Excel validation and always closes archive/workbook
+    resources.
 
     Args:
         raw: Raw bytes of an .xlsx file.
+        limits: Optional override for Excel resource limits.
 
     Returns:
         List of (sheet_name, DataFrame) pairs, one per usable sheet.
         Order matches the sheet tab order in the workbook.
 
     Raises:
-        HTTPException 400: if the bytes can't be parsed as a valid .xlsx file,
-            or if the workbook contains no usable sheets.
+        HTTPException 400: if the bytes are malformed or contain no usable sheets.
+        HTTPException 413: if the workbook exceeds safety/resource limits.
     """
-    try:
-        wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Could not parse Excel file: {exc}",
-        ) from exc
-
+    lim = limits or ExcelLimits.from_settings()
     results: list[tuple[str, pd.DataFrame]] = []
+    total_sheets = 0
 
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
+    try:
+        with open_validated_workbook(raw, limits=lim) as wb:
+            total_sheets = len(wb.sheetnames)
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
 
-        # Skip hidden sheets.
-        if ws.sheet_state != "visible":
-            logger.info("Sheet '%s' is hidden — skipping.", sheet_name)
-            continue
+                # Skip hidden sheets.
+                if ws.sheet_state != "visible":
+                    logger.info("Sheet '%s' is hidden — skipping.", sheet_name)
+                    continue
 
-        df = _sheet_to_dataframe(ws, sheet_name)
-        if df is not None:
-            results.append((sheet_name, df))
+                df = _sheet_to_dataframe(ws, sheet_name, limits=lim)
+                if df is not None:
+                    results.append((sheet_name, df))
+    except ExcelValidationError as exc:
+        logger.warning("Excel validation rejected workbook reason=%s", exc.reason_code)
+        code = (
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+            if exc.is_limit_exceeded
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(
+            status_code=code,
+            detail=str(exc),
+        ) from exc
 
     if not results:
         raise HTTPException(
@@ -218,6 +268,6 @@ def parse_excel(raw: bytes) -> list[tuple[str, pd.DataFrame]]:
 
     logger.info(
         "Excel workbook parsed: %d usable sheet(s) from %d total.",
-        len(results), len(wb.sheetnames),
+        len(results), total_sheets,
     )
     return results

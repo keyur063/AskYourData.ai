@@ -21,13 +21,21 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import io
 import math
+import re
 import threading
 from typing import Any
 
 import duckdb
 import pandas as pd
 
+from app.core.config import settings
 from app.execution.safety_validator import validate_sql_safety
+from app.ingestion.excel_safety import ExcelValidationError, open_validated_workbook
+from app.ingestion.parser import (
+    CSVValidationError,
+    decode_csv_bytes,
+    validate_csv_header_columns,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -35,6 +43,7 @@ from app.execution.safety_validator import validate_sql_safety
 # ---------------------------------------------------------------------------
 
 MIN_JOIN_RELATIONSHIP_CONFIDENCE = 0.5
+_JOIN_KEYWORD_RE = re.compile(r"\bJOIN\b", re.IGNORECASE)
 
 _JOIN_TYPE_SQL: dict[str, str] = {
     "inner": "INNER JOIN",
@@ -221,11 +230,19 @@ def _compile_joins(
     *,
     min_relationship_confidence: float | None,
     known_relationships: Sequence[Mapping[str, Any]] | None,
+    max_joins: int | None = None,
 ) -> tuple[list[str], set[str]]:
     """Compile the IR ``joins`` array into SQL JOIN clauses.
 
     Returns ``(join_clauses, participating_tables)``.
     """
+    join_limit = settings.max_query_joins if max_joins is None else max_joins
+    if len(joins) > join_limit:
+        raise JoinCompilationError(
+            f"Query contains {len(joins)} joins, which exceeds the maximum "
+            f"allowed limit of {join_limit} joins."
+        )
+
     participating_tables: set[str] = {source}
     join_clauses: list[str] = []
 
@@ -316,6 +333,7 @@ def compile_ir(
     *,
     min_relationship_confidence: float | None = MIN_JOIN_RELATIONSHIP_CONFIDENCE,
     known_relationships: Sequence[Mapping[str, Any]] | None = None,
+    max_joins: int | None = None,
 ) -> str:
     """Compile a validated structured IR dict into DuckDB SQL.
 
@@ -342,6 +360,7 @@ def compile_ir(
             joins,
             min_relationship_confidence=min_relationship_confidence,
             known_relationships=known_relationships,
+            max_joins=max_joins,
         )
     else:
         join_clauses = []
@@ -455,7 +474,11 @@ def compile_ir(
 # ---------------------------------------------------------------------------
 
 class ComplexityCapError(Exception):
-    """Raised when a query exceeds a complexity cap (row count, timeout)."""
+    """Raised when a query exceeds a complexity cap (row count, join count, memory, timeout)."""
+
+
+class QueryTimeoutError(ComplexityCapError):
+    """Raised when a DuckDB query exceeds the configured execution timeout."""
 
 
 class FileLoadError(Exception):
@@ -470,18 +493,18 @@ def _load_dataframe_from_bytes(
     file_bytes: bytes,
     source_sheet: str | None,
 ) -> pd.DataFrame:
-    """Load file bytes into a DataFrame using the correct parser.
+    """Load file bytes into a DataFrame using the shared bounded parsers.
 
-    For CSV (source_sheet is None): pandas read_csv with UTF-8 / latin-1
-    fallback, matching the ingestion parser.
+    For CSV (source_sheet is None): validates CSV column-count limit before
+    calling pandas read_csv with UTF-8 / latin-1 fallback.
 
-    For Excel (source_sheet is the exact sheet name): openpyxl with the same
-    merged-cell un-merging and offset-header detection used during ingestion,
-    so column names at query time are identical to what was catalogued.
+    For Excel (source_sheet is the exact sheet name): validates archive/XML
+    bounds via `open_validated_workbook` (guaranteeing workbook closure) and
+    uses `_sheet_to_dataframe` with merged-cell and dimension caps.
 
     Raises:
         FileLoadError: if the file cannot be loaded (bad format, missing
-            sheet, encoding failure, etc.).
+            sheet, encoding failure, resource-limit violation, etc.).
     """
     if source_sheet is None:
         # Guard against binary .xlsx (ZIP) bytes passed without source_sheet
@@ -490,82 +513,204 @@ def _load_dataframe_from_bytes(
             raise FileLoadError(
                 "Excel workbook is missing source_sheet metadata and cannot be loaded as CSV."
             )
-        # --- CSV path (identical to ingestion parser logic) ---------------
-        text: str | None = None
-        for encoding in ("utf-8", "latin-1"):
-            try:
-                text = file_bytes.decode(encoding)
-                break
-            except (UnicodeDecodeError, ValueError):
-                continue
-        if text is None:
-            raise FileLoadError("Could not decode CSV file — unsupported character encoding.")
+        # --- CSV path (shared column-count limit + UTF-8/latin-1 decode) ---
+        try:
+            text = decode_csv_bytes(file_bytes)
+            validate_csv_header_columns(text)
+        except CSVValidationError as exc:
+            raise FileLoadError(str(exc)) from exc
         try:
             df = pd.read_csv(io.StringIO(text))
         except Exception as exc:
-            raise FileLoadError(f"CSV parsing failed: {exc}") from exc
+            raise FileLoadError("CSV parsing failed: file is malformed or unreadable.") from exc
         if df.empty or len(df.columns) == 0:
             raise FileLoadError("CSV is empty or has no columns.")
+        if len(df.columns) > settings.max_csv_columns:
+            raise FileLoadError(
+                f"CSV exceeds maximum allowed column count ({settings.max_csv_columns:,})."
+            )
         df.columns = [str(c).strip() for c in df.columns]
         return df
 
     else:
-        # --- Excel path — reuse ingestion logic exactly -------------------
-        # Import here to avoid circular imports at module level.
-        import openpyxl
+        # --- Excel path — shared bounded validation + guaranteed close ----
         from app.ingestion.excel_parser import _sheet_to_dataframe
 
         try:
-            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-        except Exception as exc:
+            with open_validated_workbook(file_bytes) as wb:
+                if source_sheet not in wb.sheetnames:
+                    raise FileLoadError(
+                        f"Sheet '{source_sheet}' not found in workbook."
+                    )
+
+                ws = wb[source_sheet]
+                if ws.sheet_state != "visible":
+                    raise FileLoadError(
+                        f"Sheet '{source_sheet}' is hidden and cannot be queried."
+                    )
+
+                df = _sheet_to_dataframe(ws, source_sheet)
+                if df is None:
+                    raise FileLoadError(
+                        f"Sheet '{source_sheet}' is empty or could not be parsed."
+                    )
+                return df
+        except FileLoadError:
+            raise
+        except ExcelValidationError as exc:
             raise FileLoadError(f"Could not open Excel workbook: {exc}") from exc
+        except Exception as exc:
+            raise FileLoadError("Could not open Excel workbook.") from exc
 
-        if source_sheet not in wb.sheetnames:
-            raise FileLoadError(
-                f"Sheet '{source_sheet}' not found in workbook. "
-                f"Available sheets: {wb.sheetnames}"
-            )
 
-        ws = wb[source_sheet]
-        if ws.sheet_state != "visible":
-            raise FileLoadError(f"Sheet '{source_sheet}' is hidden and cannot be queried.")
+def _create_hardened_connection(
+    *,
+    memory_limit_mb: int,
+    threads: int,
+) -> duckdb.DuckDBPyConnection:
+    """Create an isolated, hardened in-memory DuckDB connection (P0-6).
 
-        df = _sheet_to_dataframe(ws, source_sheet)
-        if df is None:
-            raise FileLoadError(f"Sheet '{source_sheet}' is empty or could not be parsed.")
-        return df
+    Configures memory and thread caps, disables external filesystem/network
+    access and automatic/community/unsigned extension installation/loading,
+    disables disk temp spilling, and locks configuration against runtime SQL
+    tampering.
+    """
+    if memory_limit_mb < 1:
+        raise ValueError("DuckDB memory_limit_mb must be >= 1.")
+    if threads < 1:
+        raise ValueError("DuckDB threads must be >= 1.")
+    return duckdb.connect(
+        ":memory:",
+        config={
+            "memory_limit": f"{int(memory_limit_mb)}MB",
+            "threads": int(threads),
+            "enable_external_access": False,
+            "autoinstall_known_extensions": False,
+            "autoload_known_extensions": False,
+            "allow_unsigned_extensions": False,
+            "allow_community_extensions": False,
+            "max_temp_directory_size": "0B",
+            "lock_configuration": True,
+        },
+    )
 
 
 def _execute_in_duckdb(
     con: duckdb.DuckDBPyConnection,
     sql: str,
-    timeout_seconds: int,
+    timeout_seconds: int | float,
+    max_returned_rows: int,
 ) -> dict[str, Any]:
-    """Run ``sql`` against an already-populated DuckDB connection with timeout."""
+    """Run ``sql`` against a DuckDB connection with bounded fetching, timeout
+    cancellation, and synchronized single-close cleanup.
+
+    Note: ``max_returned_rows`` caps fetched output rows via ``fetchmany`` and
+    makes truncation explicit; it is NOT relied upon to protect against
+    intermediate join explosion (which is bounded by ``max_query_joins``,
+    ``max_rows_scanned``, ``memory_limit``, ``max_temp_directory_size='0B'``,
+    ``threads=1``, and ``timeout_seconds``).
+
+    This helper takes ownership of closing ``con`` so that a timed-out query
+    never races ``con.close()`` concurrently with an unwinding worker thread.
+    """
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be > 0.")
+    if max_returned_rows < 1:
+        raise ValueError("max_returned_rows must be >= 1.")
+
     result_container: dict[str, Any] = {}
     error_container: list[Exception] = []
+    cancel_event = threading.Event()
+    close_lock = threading.Lock()
+    state = {"timed_out": False, "closed": False}
 
-    def _run_query():
+    def _safe_close_once() -> None:
+        with close_lock:
+            if state["closed"]:
+                return
+            state["closed"] = True
         try:
-            result = con.execute(sql)
-            columns = [desc[0] for desc in result.description]
-            rows = result.fetchall()
+            con.close()
+        except Exception:
+            pass
+
+    def _run_query() -> None:
+        try:
+            if cancel_event.is_set():
+                return
+            cursor = con.execute(sql)
+            columns = [desc[0] for desc in (cursor.description or [])]
+            # Bounded fetch: request one extra row to detect truncation without
+            # materializing an unbounded result set in Python memory.
+            fetched = cursor.fetchmany(max_returned_rows + 1)
+            truncated = len(fetched) > max_returned_rows
+            rows = fetched[:max_returned_rows]
             result_container["columns"] = columns
             result_container["rows"] = [list(row) for row in rows]
+            if truncated:
+                result_container["truncated"] = True
+                result_container["max_returned_rows"] = max_returned_rows
+        except duckdb.OutOfMemoryException as exc:
+            error_container.append(
+                ComplexityCapError(
+                    "Query exceeded the configured memory limit. "
+                    "Try a simpler query or add filters."
+                )
+            )
         except Exception as exc:
             error_container.append(exc)
+        finally:
+            # If the caller already timed out and handed off cleanup, close
+            # the connection now that execution has safely unwound.
+            should_close = False
+            with close_lock:
+                if state["timed_out"] and not state["closed"]:
+                    state["closed"] = True
+                    should_close = True
+            if should_close:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
     thread = threading.Thread(target=_run_query, daemon=True)
     thread.start()
     thread.join(timeout=timeout_seconds)
 
     if thread.is_alive():
-        con.interrupt()
-        thread.join(timeout=2)
-        raise ComplexityCapError(
+        cancel_event.set()
+        # Repeatedly nudge interrupt across short joins so DuckDB aborts
+        # promptly even if the interrupt arrives right at statement start.
+        for _ in range(10):
+            try:
+                con.interrupt()
+            except Exception:
+                pass
+            thread.join(timeout=0.2)
+            if not thread.is_alive():
+                break
+
+        with close_lock:
+            if thread.is_alive():
+                # Hand off cleanup to worker's finally block to avoid closing
+                # the connection concurrently while C++ execution unwinds.
+                state["timed_out"] = True
+                close_here = False
+            else:
+                close_here = not state["closed"]
+                state["closed"] = True
+        if close_here:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+        raise QueryTimeoutError(
             f"Query exceeded the {timeout_seconds}s timeout. "
             f"Try a simpler query or reduce the dataset size."
         )
+
+    _safe_close_once()
 
     if error_container:
         raise error_container[0]
@@ -579,43 +724,36 @@ def execute_query(
     *,
     source_sheet: str | None = None,
     max_rows: int | None = None,
-    timeout_seconds: int | None = None,
+    timeout_seconds: int | float | None = None,
+    max_returned_rows: int | None = None,
+    memory_limit_mb: int | None = None,
+    threads: int | None = None,
 ) -> dict[str, Any]:
     """Execute a compiled SQL query against CSV or Excel data using DuckDB.
 
     1. Runs safety_validator.validate_sql_safety(sql) — NEVER skip.
     2. Loads the file bytes into a pandas DataFrame via _load_dataframe_from_bytes:
-       - CSV  (source_sheet=None)       : read_csv with UTF-8/latin-1 fallback.
-       - Excel (source_sheet='SheetName'): openpyxl with the same merged-cell
-         and offset-header logic used at ingestion time.
-    3. Registers the DataFrame as a DuckDB relation named ``"data"``.
-    4. **Complexity caps (L4.4):** checks row count; executes with timeout.
-    5. Returns ``{"columns": [...], "rows": [...]}``.
-
-    Args:
-        sql           : SQL string (output of compile_ir).
-        file_bytes    : Raw file bytes from Supabase Storage (.csv or .xlsx).
-        source_sheet  : None for CSV; exact sheet name for Excel.
-        max_rows      : Override for max rows scanned (defaults to settings).
-        timeout_seconds: Override for query timeout (defaults to settings).
+       - CSV  (source_sheet=None)       : column-bounded read_csv with UTF-8/latin-1 fallback.
+       - Excel (source_sheet='SheetName'): shared bounded validation + openpyxl.
+    3. Enforces input row-count cap BEFORE DuckDB execution.
+    4. Creates a hardened in-memory DuckDB connection (memory, threads, no external
+       access, no extension auto-install/load, locked config).
+    5. Executes with timeout cancellation and bounded ``fetchmany`` output cap.
 
     Returns:
-        Dict with ``columns`` (list of column name strings) and ``rows``
-        (list of row lists).
-
-    Raises:
-        SQLSafetyError    : if the SQL fails the safety check.
-        FileLoadError     : if the data file cannot be loaded (I/O / parse).
-                            Callers should NOT pass this to the LLM repair loop.
-        ComplexityCapError: if rows exceed cap or query times out.
-        duckdb.Error      : on DuckDB execution failures (SQL errors).
+        Dict with ``columns`` and ``rows`` (and ``truncated=True``,
+        ``max_returned_rows`` when output exceeds the returned-row limit).
     """
-    from app.core.config import settings
-
     if max_rows is None:
         max_rows = settings.max_rows_scanned
     if timeout_seconds is None:
         timeout_seconds = settings.query_timeout_seconds
+    if max_returned_rows is None:
+        max_returned_rows = settings.max_returned_rows
+    if memory_limit_mb is None:
+        memory_limit_mb = settings.duckdb_memory_limit_mb
+    if threads is None:
+        threads = settings.duckdb_threads
 
     # --- Step 1: safety check (NON-NEGOTIABLE) ----------------------------
     validate_sql_safety(sql)
@@ -623,24 +761,26 @@ def execute_query(
     # --- Step 2: load into DataFrame (raises FileLoadError — do not repair)
     df = _load_dataframe_from_bytes(file_bytes, source_sheet)
 
-    # --- Step 3: register DataFrame with DuckDB (no temp files, no path leak)
-    con = duckdb.connect(":memory:")
+    # --- Step 3: row-count cap (L4.4) -------------------------------------
+    row_count = len(df)
+    if row_count > max_rows:
+        raise ComplexityCapError(
+            f"Source data has {row_count:,} rows, which exceeds the "
+            f"maximum of {max_rows:,} rows. Reduce the dataset size "
+            f"or increase the row cap."
+        )
+
+    # --- Step 4: hardened DuckDB connection + bounded execution -----------
+    con = _create_hardened_connection(
+        memory_limit_mb=memory_limit_mb,
+        threads=threads,
+    )
     try:
         con.register("data", df)
-
-        # --- Step 3.5: row-count cap (L4.4) --------------------------------
-        row_count = len(df)
-        if row_count > max_rows:
-            raise ComplexityCapError(
-                f"Source data has {row_count:,} rows, which exceeds the "
-                f"maximum of {max_rows:,} rows. Reduce the dataset size "
-                f"or increase the row cap."
-            )
-
-        # --- Step 4: execute with timeout (L4.4) ---------------------------
-        return _execute_in_duckdb(con, sql, timeout_seconds)
-    finally:
+    except Exception:
         con.close()
+        raise
+    return _execute_in_duckdb(con, sql, timeout_seconds, max_returned_rows)
 
 
 def execute_multi_table_query(
@@ -648,32 +788,51 @@ def execute_multi_table_query(
     tables: Mapping[str, TableSource],
     *,
     max_rows: int | None = None,
-    timeout_seconds: int | None = None,
+    timeout_seconds: int | float | None = None,
+    max_returned_rows: int | None = None,
+    max_joins: int | None = None,
+    memory_limit_mb: int | None = None,
+    threads: int | None = None,
 ) -> dict[str, Any]:
     """Execute a compiled multi-table SQL query against authorized TableSources.
 
     1. Runs ``safety_validator.validate_sql_safety(sql)`` — NEVER skip.
-    2. Loads each participating table into a pandas DataFrame (CSV or Excel).
-    3. Enforces total row-count cap across all participating tables.
-    4. Registers each authorized table by its catalog name in an isolated
-       in-memory DuckDB connection (no filesystem paths, no external attachments).
-    5. Executes with timeout and returns ``{"columns": [...], "rows": [...]}``.
+    2. Enforces ``max_joins`` (both participating table count and SQL JOIN count)
+       BEFORE loading data or creating DuckDB views.
+    3. Loads each participating table into a pandas DataFrame (CSV or Excel).
+    4. Enforces total input row-count cap across all participating tables.
+    5. Registers each authorized table in a hardened in-memory DuckDB connection
+       (memory cap, single thread, external access & extensions disabled).
+    6. Executes with timeout cancellation and bounded ``fetchmany`` output cap.
 
     Callers MUST authorize every table's workspace ownership and Storage access
     before passing ``tables`` here.
     """
-    from app.core.config import settings
-
     if max_rows is None:
         max_rows = settings.max_rows_scanned
     if timeout_seconds is None:
         timeout_seconds = settings.query_timeout_seconds
+    if max_returned_rows is None:
+        max_returned_rows = settings.max_returned_rows
+    if max_joins is None:
+        max_joins = settings.max_query_joins
+    if memory_limit_mb is None:
+        memory_limit_mb = settings.duckdb_memory_limit_mb
+    if threads is None:
+        threads = settings.duckdb_threads
 
     # --- Step 1: safety check (NON-NEGOTIABLE) ----------------------------
     validate_sql_safety(sql)
 
     if not tables:
         raise ValueError("execute_multi_table_query requires at least one table.")
+
+    # --- Step 1.5: enforce join count cap (P0-6) --------------------------
+    sql_join_count = len(_JOIN_KEYWORD_RE.findall(sql))
+    if sql_join_count > max_joins or len(tables) > (max_joins + 1):
+        raise ComplexityCapError(
+            f"Query exceeds the maximum allowed limit of {max_joins} joins."
+        )
 
     # --- Step 2: load all participating DataFrames ------------------------
     dataframes: dict[str, pd.DataFrame] = {}
@@ -693,11 +852,15 @@ def execute_multi_table_query(
             f"or increase the row cap."
         )
 
-    # --- Step 4: register all views & execute with timeout ----------------
-    con = duckdb.connect(":memory:")
+    # --- Step 4: register all views in hardened DuckDB & execute ----------
+    con = _create_hardened_connection(
+        memory_limit_mb=memory_limit_mb,
+        threads=threads,
+    )
     try:
         for table_name, df in dataframes.items():
             con.register(table_name, df)
-        return _execute_in_duckdb(con, sql, timeout_seconds)
-    finally:
+    except Exception:
         con.close()
+        raise
+    return _execute_in_duckdb(con, sql, timeout_seconds, max_returned_rows)

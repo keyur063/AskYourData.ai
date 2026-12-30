@@ -34,6 +34,8 @@ from collections.abc import Mapping, Sequence
 import re
 from typing import Any
 
+from app.core.config import settings
+
 
 class SQLSafetyError(Exception):
     """Raised when a SQL string contains write or DDL keywords."""
@@ -247,6 +249,7 @@ def validate_join_safety(
     workspace_id: str,
     authorized_tables: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]],
     strict_columns: bool = True,
+    max_joins: int | None = None,
 ) -> list[str]:
     """Verify workspace isolation and authorized catalog compliance for a Query IR.
 
@@ -369,6 +372,13 @@ def validate_join_safety(
         raise JoinSafetyError(
             "IR 'joins' must be a list.",
             reason_code="invalid_join_structure",
+        )
+    join_limit = settings.max_query_joins if max_joins is None else max_joins
+    if len(joins) > join_limit:
+        raise JoinSafetyError(
+            f"Query contains {len(joins)} joins, which exceeds the maximum "
+            f"allowed limit of {join_limit} joins.",
+            reason_code="too_many_joins",
         )
     has_joins = len(joins) > 0
 

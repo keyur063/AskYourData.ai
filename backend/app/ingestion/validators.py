@@ -19,6 +19,8 @@ from app.ingestion.storage import (
 
 logger = get_logger(__name__)
 
+_UPLOAD_READ_CHUNK_BYTES = 64 * 1024  # 64 KiB bounded chunk reads
+
 ALLOWED_EXTENSIONS = set(ALLOWED_STORAGE_EXTENSIONS)
 
 # MIME types seen in practice for CSV and Excel.
@@ -40,7 +42,8 @@ async def validate_upload(file: UploadFile) -> tuple[bytes, str]:
       1. Filename satisfies strict Storage-safe validation and has an allowed
          extension (.csv or .xlsx).
       2. Content-Type is in the allow list (best-effort; browsers vary).
-      3. File size is non-empty and ≤ MAX_FILE_SIZE_MB.
+      3. File size is read in bounded 64 KiB chunks and must be non-empty
+         and <= MAX_FILE_SIZE_MB (default 5 MiB).
 
     Returns:
         Tuple of (raw_bytes, extension) where extension is ".csv" or ".xlsx".
@@ -65,25 +68,52 @@ async def validate_upload(file: UploadFile) -> tuple[bytes, str]:
             content_type, ext,
         )
 
-    # Size check — read entire file into memory (max 5 MB is fine)
+    # Size check — fast-fail if spooled size is already known to exceed cap,
+    # then read in bounded chunks so we never buffer unbounded uploads.
     max_bytes = settings.max_file_size_mb * 1024 * 1024
-    raw = await file.read()
-    if len(raw) > max_bytes:
+    declared_size = getattr(file, "size", None)
+    if isinstance(declared_size, int) and declared_size > max_bytes:
+        logger.warning(
+            "Upload rejected via file.size limit=%d ext='%s'",
+            max_bytes, ext,
+        )
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=(
-                f"File too large: {len(raw):,} bytes "
-                f"(limit: {settings.max_file_size_mb} MB)."
+                f"File too large: exceeds maximum allowed size of "
+                f"{settings.max_file_size_mb} MB."
             ),
         )
 
-    if len(raw) == 0:
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(_UPLOAD_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            logger.warning(
+                "Upload rejected during bounded chunk read limit=%d ext='%s'",
+                max_bytes, ext,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=(
+                    f"File too large: exceeds maximum allowed size of "
+                    f"{settings.max_file_size_mb} MB."
+                ),
+            )
+        chunks.append(chunk)
+
+    if total_bytes == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="File is empty.",
         )
 
-    logger.info("Upload validated: '%s', %d bytes, ext='%s'", filename, len(raw), ext)
+    raw = b"".join(chunks)
+    logger.info("Upload validated: '%s', %d bytes, ext='%s'", filename, total_bytes, ext)
     return raw, ext
 
 

@@ -12,6 +12,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.core.body_limit import RequestBodyLimitMiddleware
 from app.core.logging import get_logger, request_id_ctx
 from app.core.security import CurrentUser, require_user
 
@@ -22,6 +23,13 @@ app = FastAPI(
     version="0.1.0-lean",
     description="Natural-language queries over your CSV data.",
 )
+
+# ---------------------------------------------------------------------------
+# Pre-parsing bounded request-body limit (P0-5) — registered before CORS and
+# request-id so Starlette wraps it inside them (CORS/request-id still run on
+# 413 responses, while body limiting runs BEFORE FastAPI multipart parsing).
+# ---------------------------------------------------------------------------
+app.add_middleware(RequestBodyLimitMiddleware)
 
 # ---------------------------------------------------------------------------
 # CORS — allow the Next.js dev server in local development.

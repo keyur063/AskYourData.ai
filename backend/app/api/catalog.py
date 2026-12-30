@@ -67,7 +67,7 @@ class CatalogTableDetail(BaseModel):
     "/workspaces/{workspace_id}/catalog/tables",
     response_model=list[CatalogTableSummary],
 )
-async def list_catalog_tables(
+def list_catalog_tables(
     workspace_id: UUID,
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
@@ -80,7 +80,7 @@ async def list_catalog_tables(
     "/workspaces/{workspace_id}/catalog/tables/{table_id}",
     response_model=CatalogTableDetail,
 )
-async def get_catalog_table(
+def get_catalog_table(
     workspace_id: UUID,
     table_id: UUID,
     current_user: Annotated[CurrentUser, Depends(require_user)],

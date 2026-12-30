@@ -18,7 +18,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
+from app.core.config import settings
 from app.core.logging import get_logger
+from app.core.rate_limit import enforce_user_limit
 from app.core.security import CurrentUser, require_user
 from app.llm.key_store import store_key, get_key_status, delete_key
 
@@ -45,7 +47,7 @@ class KeyStatusResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 @router.post("/me/groq-key", response_model=KeyStatusResponse, status_code=200)
-async def set_groq_key(
+def set_groq_key(
     body: SetKeyRequest,
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
@@ -55,13 +57,18 @@ async def set_groq_key(
     returned. After storing, returns the same shape as GET (configured
     status + model) so the frontend can update UI state in one call.
     """
+    enforce_user_limit(
+        "mutation",
+        current_user.user_id,
+        settings.rate_limit_mutations_per_minute,
+    )
     store_key(current_user.user_id, body.api_key, body.model)
     logger.info("Groq key set for user_id=%s", current_user.user_id)
     return KeyStatusResponse(configured=True, model=body.model)
 
 
 @router.get("/me/groq-key", response_model=KeyStatusResponse)
-async def get_groq_key(
+def get_groq_key(
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
     """Check whether the caller has a Groq API key configured.
@@ -69,15 +76,20 @@ async def get_groq_key(
     Returns {configured: true/false, model: "..." | null}.
     NEVER returns the raw key.
     """
-    status = get_key_status(current_user.user_id)
-    return KeyStatusResponse(**status)
+    key_status = get_key_status(current_user.user_id)
+    return KeyStatusResponse(**key_status)
 
 
 @router.delete("/me/groq-key", status_code=204)
-async def remove_groq_key(
+def remove_groq_key(
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
     """Remove the caller's stored Groq API key."""
+    enforce_user_limit(
+        "mutation",
+        current_user.user_id,
+        settings.rate_limit_mutations_per_minute,
+    )
     delete_key(current_user.user_id)
     logger.info("Groq key removed for user_id=%s", current_user.user_id)
 

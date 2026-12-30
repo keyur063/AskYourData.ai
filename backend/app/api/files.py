@@ -40,11 +40,15 @@ from uuid import UUID
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 import pandas as pd
 from postgrest.exceptions import APIError
 from pydantic import BaseModel
 
+from app.core.concurrency import ConcurrencyLimitExceededError, heavy_op_limiter
+from app.core.config import settings
 from app.core.logging import get_logger
+from app.core.rate_limit import enforce_user_limit
 from app.core.security import CurrentUser, require_user
 from app.core.supabase_client import rls_client, service_client
 from app.ingestion.excel_parser import parse_excel
@@ -195,38 +199,18 @@ def _derive_table_name(base_stem: str, sheet_name: str, total_sheets: int) -> st
 # Endpoints
 # ---------------------------------------------------------------------------
 
-@router.post(
-    "/workspaces/{workspace_id}/files",
-    status_code=status.HTTP_201_CREATED,
-    response_model=FileOut,
-)
-async def upload_file_endpoint(
-    workspace_id: UUID,
-    file: UploadFile,
-    response: Response,
-    current_user: Annotated[CurrentUser, Depends(require_user)],
-):
-    """Upload a CSV or Excel (.xlsx) file to a workspace.
-
-    Synchronous: validates, parses, stores, and returns READY in one call.
-    Rejects oversized files (413), unsupported file types (400), and duplicates (409).
-
-    For Excel files with multiple sheets, creates one catalog_tables entry
-    per visible, non-blank sheet — all sharing the same file record.
-    """
-    ws_id = str(workspace_id)
-
-    # ── 0. Verify workspace membership ───────────────────────────────────
+def _verify_workspace_membership(ws_id: str, jwt: str) -> None:
+    """Verify caller belongs to workspace via RLS (runs off the event loop)."""
     try:
         ws_check = (
-            rls_client(current_user.jwt)
+            rls_client(jwt)
             .table("workspaces")
             .select("id")
             .eq("id", ws_id)
             .execute()
         )
     except Exception as exc:
-        logger.error("workspace check failed ws=%s err=%s", ws_id, exc)
+        logger.error("workspace check failed ws=%s err_type=%s", ws_id, type(exc).__name__)
         raise HTTPException(status_code=500, detail="Workspace lookup failed.") from exc
 
     if not ws_check.data:
@@ -235,24 +219,25 @@ async def upload_file_endpoint(
             detail="Workspace not found or you are not a member.",
         )
 
-    # ── 1. Validate (filename, extension, size) ──────────────────────────
-    raw, ext = await validate_upload(file)
-    try:
-        filename = validate_upload_filename(file.filename)
-    except StoragePathValidationError as exc:
-        logger.warning("upload filename rejected ws=%s reason=%s", ws_id, exc.reason_code)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
+def _process_validated_upload(
+    *,
+    ws_id: str,
+    user_id: str,
+    jwt: str,
+    filename: str,
+    raw: bytes,
+    ext: str,
+) -> tuple[dict, str]:
+    """Run synchronous heavy upload processing inside the bounded heavy-op pool.
+
+    Returns `(file_row, relationship_detection_header_value)`.
+    """
     # ── 2. Parse file into (sheet_name, DataFrame) pairs ─────────────────
     if ext == ".xlsx":
         sheets = parse_excel(raw)  # [(sheet_name, df), ...]
-        # total_rows = sum of all sheet rows (stored on the file record)
         total_row_count = sum(len(df) for _, df in sheets)
     else:
-        # CSV: single implicit sheet named after the file stem
         df = parse_csv(raw)
         stem = filename.rsplit(".", 1)[0] if "." in filename else filename
         sheets = [(stem, df)]
@@ -294,7 +279,6 @@ async def upload_file_endpoint(
             detail=str(exc),
         ) from exc
     except StorageObjectExistsError as exc:
-        # Pre-existing Storage object — ownership not established; never delete.
         logger.warning(
             "storage object collision ws=%s hash_prefix=%s",
             ws_id, content_hash[:12],
@@ -307,7 +291,6 @@ async def upload_file_endpoint(
             ),
         ) from exc
     except Exception as exc:
-        # Ambiguous upload/network error — ownership not established; never delete.
         logger.error("storage upload failed ws=%s err_type=%s", ws_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -327,7 +310,7 @@ async def upload_file_endpoint(
                 "size_bytes": len(raw),
                 "row_count": total_row_count,
                 "state": "READY",
-                "uploaded_by": current_user.user_id,
+                "uploaded_by": user_id,
             })
             .execute()
         )
@@ -359,7 +342,6 @@ async def upload_file_endpoint(
         ) from exc
 
     if not result.data:
-        # Empty response without definitive error is ambiguous — do not delete Storage object.
         raise HTTPException(status_code=500, detail="File insert returned no data.")
 
     file_row = result.data[0]
@@ -374,9 +356,6 @@ async def upload_file_endpoint(
         try:
             columns = infer_schema(df)
             table_name = _derive_table_name(base_stem, sheet_name, len(sheets))
-            # source_sheet: exact original sheet name for Excel, None for CSV.
-            # The executor uses this to load the correct sheet at query time;
-            # don't try to derive it from table_name (which is slugified).
             source_sheet = sheet_name if ext == ".xlsx" else None
             table_row = create_catalog_entry(
                 workspace_id=ws_id,
@@ -395,9 +374,11 @@ async def upload_file_endpoint(
                 file_id, sheet_name, table_name, len(df),
             )
         except Exception as exc:
-            # Catalog failure shouldn't fail the upload — file is already READY.
-            logger.error("catalog write failed file=%s sheet='%s' err=%s", file_id, sheet_name, exc)
-            catalog_errors.append(f"Sheet '{sheet_name}': {exc}")
+            logger.error(
+                "catalog write failed file=%s sheet='%s' err_type=%s",
+                file_id, sheet_name, type(exc).__name__,
+            )
+            catalog_errors.append(f"Sheet '{sheet_name}': {type(exc).__name__}")
 
     if catalog_errors:
         logger.warning(
@@ -406,15 +387,16 @@ async def upload_file_endpoint(
         )
 
     # ── 8. Relationship detection (once after all sheets are catalogued) ──
+    rel_header = "skipped"
     if created_table_ids:
         try:
             rel_summary = detect_and_persist_relationships(
                 workspace_id=ws_id,
-                jwt=current_user.jwt,
+                jwt=jwt,
                 new_table_ids=created_table_ids,
                 preloaded_dataframes=preloaded_dataframes,
             )
-            response.headers["X-Relationship-Detection"] = "ok"
+            rel_header = "ok"
             logger.info(
                 "relationship detection complete file=%s ws=%s detected=%d inserted=%d updated=%d deleted=%d skipped=%d",
                 file_id,
@@ -426,21 +408,78 @@ async def upload_file_endpoint(
                 rel_summary.skipped,
             )
         except Exception as exc:
-            # Preserve READY upload response so the stored/catalogued file is not
-            # orphaned behind a 500 (which would cause 409 on retry), while making
-            # the failure explicit in server error logs and response headers.
             logger.error(
-                "relationship detection failed file=%s ws=%s err=%s",
-                file_id, ws_id, exc, exc_info=True,
+                "relationship detection failed file=%s ws=%s err_type=%s",
+                file_id, ws_id, type(exc).__name__, exc_info=True,
             )
-            response.headers["X-Relationship-Detection"] = "failed"
-    else:
-        response.headers["X-Relationship-Detection"] = "skipped"
+            rel_header = "failed"
 
     logger.info(
         "file uploaded id=%s ws=%s name=%s sheets=%d total_rows=%d",
         file_id, ws_id, filename, len(sheets), total_row_count,
     )
+    return file_row, rel_header
+
+
+@router.post(
+    "/workspaces/{workspace_id}/files",
+    status_code=status.HTTP_201_CREATED,
+    response_model=FileOut,
+)
+async def upload_file_endpoint(
+    workspace_id: UUID,
+    file: UploadFile,
+    response: Response,
+    current_user: Annotated[CurrentUser, Depends(require_user)],
+):
+    """Upload a CSV or Excel (.xlsx) file to a workspace.
+
+    Validates, parses, stores, and returns READY in one call while keeping
+    the FastAPI event loop non-blocking and bounding concurrent heavy work.
+    Rejects oversized files (413), unsupported/invalid files (400),
+    duplicates (409), rate-limited callers (429), and saturated capacity (503).
+    """
+    enforce_user_limit(
+        "upload",
+        current_user.user_id,
+        settings.rate_limit_uploads_per_minute,
+    )
+    ws_id = str(workspace_id)
+
+    # ── 0. Verify workspace membership (off the event loop) ──────────────
+    await run_in_threadpool(_verify_workspace_membership, ws_id, current_user.jwt)
+
+    # ── 1. Validate (filename, extension, bounded chunked size read) ─────
+    raw, ext = await validate_upload(file)
+    try:
+        filename = validate_upload_filename(file.filename)
+    except StoragePathValidationError as exc:
+        logger.warning("upload filename rejected ws=%s reason=%s", ws_id, exc.reason_code)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    # ── 2–8. Execute heavy parse/storage/catalog/relationship work bounded ─
+    try:
+        file_row, rel_header = await heavy_op_limiter.run(
+            _process_validated_upload,
+            ws_id=ws_id,
+            user_id=current_user.user_id,
+            jwt=current_user.jwt,
+            filename=filename,
+            raw=raw,
+            ext=ext,
+        )
+    except ConcurrencyLimitExceededError as exc:
+        logger.warning("Upload rejected due to heavy-op saturation ws=%s", ws_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server is busy processing other requests. Please retry shortly.",
+            headers={"Retry-After": "5"},
+        ) from exc
+
+    response.headers["X-Relationship-Detection"] = rel_header
     return file_row
 
 
@@ -448,7 +487,7 @@ async def upload_file_endpoint(
     "/workspaces/{workspace_id}/files/{file_id}",
     response_model=FileOut,
 )
-async def get_file(
+def get_file(
     workspace_id: UUID,
     file_id: UUID,
     current_user: Annotated[CurrentUser, Depends(require_user)],
@@ -474,7 +513,7 @@ async def get_file(
     "/workspaces/{workspace_id}/files",
     response_model=list[FileOut],
 )
-async def list_files(
+def list_files(
     workspace_id: UUID,
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):

@@ -23,14 +23,17 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
 import re
 
 import duckdb
 
+from app.core.concurrency import ConcurrencyLimitExceededError, heavy_op_limiter
+from app.core.config import settings
 from app.core.logging import get_logger
+from app.core.rate_limit import enforce_user_limit
 from app.core.security import CurrentUser, require_user
 from app.catalog.service import (
     get_tables,
@@ -45,6 +48,7 @@ from app.execution.duckdb_backend import (
     ComplexityCapError,
     FileLoadError,
     JoinCompilationError,
+    QueryTimeoutError,
     TableSource,
 )
 from app.execution.safety_validator import (
@@ -86,6 +90,8 @@ class QueryResponse(BaseModel):
     confidence: float
     ir: dict[str, Any] | None = None
     repaired: bool = False
+    truncated: bool = False
+    max_returned_rows: int | None = None
 
 
 class FallbackResponse(BaseModel):
@@ -296,37 +302,13 @@ def _load_authorized_workspace_context(
 # Endpoint
 # ---------------------------------------------------------------------------
 
-@router.post(
-    "/workspaces/{workspace_id}/query",
-    response_model=QueryResponse | FallbackResponse,
-)
-async def query_workspace(
-    workspace_id: UUID,
+def _execute_query_pipeline_sync(
+    *,
+    ws_id: str,
     body: QueryRequest,
-    current_user: Annotated[CurrentUser, Depends(require_user)],
-):
-    """Execute a natural-language query against workspace table(s).
-
-    Full pipeline: write-intent check → primary & workspace catalog auth →
-    planner → confidence check → IR validation → join/workspace safety →
-    SQL compilation & SQL safety → authorized Storage fetch → DuckDB execution.
-    """
-    ws_id = str(workspace_id)
-
-    # --- Step 0: Write-intent check (question-level) ----------------------
-    # Catches mutation requests before the planner runs. The SQL-level
-    # safety validator (L4.2) is the hard safety guarantee; this step
-    # provides consistent UX — a clear refusal rather than a silent SELECT.
-    m = _WRITE_INTENT_RE.search(body.question)
-    if m:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"This platform is read-only — '{m.group(0)}' operations are not "
-                f"supported. Only questions that read or summarise data are allowed."
-            ),
-        )
-
+    current_user: CurrentUser,
+) -> QueryResponse | FallbackResponse:
+    """Synchronous query pipeline executed inside the bounded heavy-op pool."""
     # --- Step 1: Look up & verify primary catalog table + file (RLS) ------
     # Authorization and metadata validation MUST succeed before invoking
     # plan_query or any BYOK LLM call, and before privileged Storage access.
@@ -391,7 +373,6 @@ async def query_workspace(
 
     table_name = table["name"]
     columns = table.get("columns", [])
-    source_sheet: str | None = table.get("source_sheet")
 
     columns_description = ", ".join(
         f"{col['name']} ({col['data_type']})" for col in columns
@@ -418,16 +399,16 @@ async def query_workspace(
                 workspace_id=ws_id,
             )
     except LLMProviderError as exc:
-        logger.error("Planner failed: %s", exc)
+        logger.error("Planner failed ws=%s err_type=%s", ws_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"LLM service error: {exc}",
         ) from exc
     except LLMValidationError as exc:
-        logger.warning("Planner output invalid: %s", exc)
+        logger.warning("Planner output invalid ws=%s err_type=%s", ws_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Planner produced invalid output: {exc}",
+            detail="Planner produced an invalid query plan. Please rephrase your question and try again.",
         ) from exc
 
     # --- Step 3: Confidence check (L5.3 + P2.3.4) -------------------------
@@ -441,7 +422,7 @@ async def query_workspace(
     try:
         validate_ir(ir_for_validation)
     except IRValidationError as exc:
-        logger.warning("IR validation failed: %s", exc)
+        logger.warning("IR validation failed ws=%s err=%s", ws_id, exc)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"IR validation error: {exc}",
@@ -550,7 +531,7 @@ async def query_workspace(
         for tname in participating_tables
     }
 
-    # --- Step 7: Execute (L4.2 safety + L4.3/P2.3.2 DuckDB + L4.4 caps) --
+    # --- Step 7: Execute (L4.2 safety + L4.3/P2.3.2 DuckDB + P0-6 caps) --
     try:
         if has_joins:
             result = execute_multi_table_query(sql, table_sources)
@@ -562,9 +543,6 @@ async def query_workspace(
                 source_sheet=primary_src.source_sheet,
             )
     except (FileLoadError, OSError, duckdb.IOException) as exc:
-        # File I/O / parse failure — the LLM cannot fix these, so never invoke
-        # the repair loop. Log safe structured metadata only and return a
-        # clean message with no filesystem paths or parser payloads.
         logger.error(
             "File load failed ws=%s table=%s file=%s err_type=%s",
             ws_id, requested_table_id, canonical_file_id, type(exc).__name__,
@@ -579,6 +557,12 @@ async def query_workspace(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Generated SQL failed safety check: {exc}",
         ) from exc
+    except QueryTimeoutError as exc:
+        logger.warning("Query timed out ws=%s table=%s", ws_id, requested_table_id)
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=str(exc),
+        ) from exc
     except ComplexityCapError as exc:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -586,7 +570,10 @@ async def query_workspace(
         ) from exc
     except Exception as exec_err:
         # --- Step 8: Repair attempt (L6.1) — genuine SQL errors only ------
-        logger.warning("Execution failed, attempting repair: %s", exec_err)
+        logger.warning(
+            "Execution failed, attempting repair ws=%s table=%s err_type=%s",
+            ws_id, requested_table_id, type(exec_err).__name__,
+        )
         try:
             if has_joins:
                 repair_cols_desc = "; ".join(
@@ -631,6 +618,8 @@ async def query_workspace(
                 confidence=repaired["confidence"],
                 ir=repaired["ir"],
                 repaired=True,
+                truncated=bool(repaired.get("truncated", False)),
+                max_returned_rows=repaired.get("max_returned_rows"),
             )
         except (FileLoadError, OSError, duckdb.IOException) as io_err:
             logger.error(
@@ -643,8 +632,8 @@ async def query_workspace(
             ) from io_err
         except QueryRepairFailed as repair_err:
             logger.error(
-                "Query failed and could not be repaired ws=%s table=%s: original=%s | repair=%s",
-                ws_id, body.table_id, repair_err.original_error, repair_err.repair_error,
+                "Query failed and could not be repaired ws=%s table=%s",
+                ws_id, requested_table_id,
             )
             safe_error = _sanitize_error_for_client(repair_err.original_error)
             raise HTTPException(
@@ -664,5 +653,62 @@ async def query_workspace(
         sql=sql,
         confidence=confidence,
         ir=ir,
+        truncated=bool(result.get("truncated", False)),
+        max_returned_rows=result.get("max_returned_rows"),
     )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/query",
+    response_model=QueryResponse | FallbackResponse,
+)
+async def query_workspace(
+    workspace_id: UUID,
+    body: QueryRequest,
+    response: Response,
+    current_user: Annotated[CurrentUser, Depends(require_user)],
+):
+    """Execute a natural-language query against workspace table(s).
+
+    Full pipeline: rate-limit → write-intent check → bounded heavy-op execution
+    (primary & workspace catalog auth → planner → confidence check → IR validation →
+    join/workspace safety → SQL compilation & SQL safety → authorized Storage fetch →
+    hardened DuckDB execution → optional bounded repair).
+    """
+    enforce_user_limit(
+        "query",
+        current_user.user_id,
+        settings.rate_limit_queries_per_minute,
+    )
+    ws_id = str(workspace_id)
+
+    # --- Step 0: Write-intent check (question-level) ----------------------
+    m = _WRITE_INTENT_RE.search(body.question)
+    if m:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"This platform is read-only — '{m.group(0)}' operations are not "
+                f"supported. Only questions that read or summarise data are allowed."
+            ),
+        )
+
+    try:
+        outcome = await heavy_op_limiter.run(
+            _execute_query_pipeline_sync,
+            ws_id=ws_id,
+            body=body,
+            current_user=current_user,
+        )
+    except ConcurrencyLimitExceededError as exc:
+        logger.warning("Query rejected due to heavy-op saturation ws=%s", ws_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server is busy processing other requests. Please retry shortly.",
+            headers={"Retry-After": "5"},
+        ) from exc
+
+    if isinstance(outcome, QueryResponse) and outcome.truncated:
+        response.headers["X-Result-Truncated"] = "true"
+    return outcome
 

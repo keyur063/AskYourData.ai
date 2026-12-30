@@ -115,12 +115,55 @@ SUPABASE_ANON_KEY=
 SUPABASE_SERVICE_ROLE_KEY=
 DATABASE_URL=
 GROQ_BASE_URL=https://api.groq.com/openai/v1
+GROQ_TIMEOUT_SECONDS=30
+GROQ_MAX_RETRIES=2
+GROQ_MAX_OUTPUT_TOKENS=2048
 ENCRYPTION_KEY=
-MAX_QUERY_REPAIR_ATTEMPTS=1
+
+# Upload, CSV & Excel safety limits
 MAX_FILE_SIZE_MB=5
+UPLOAD_MULTIPART_OVERHEAD_BYTES=262144
+MAX_CSV_COLUMNS=500
+MAX_EXCEL_ZIP_ENTRIES=500
+MAX_EXCEL_UNCOMPRESSED_BYTES=52428800
+MAX_EXCEL_SHEETS=25
+MAX_EXCEL_ROWS=200000
+MAX_EXCEL_COLUMNS=500
+MAX_EXCEL_CELLS=2000000
+MAX_EXCEL_MERGED_RANGES=10000
+MAX_EXCEL_MERGED_CELLS=50000
+
+# Query pipeline & DuckDB resource limits
+MAX_QUERY_REPAIR_ATTEMPTS=1
 MAX_ROWS_SCANNED=1000000
 QUERY_TIMEOUT_SECONDS=10
+DUCKDB_MEMORY_LIMIT_MB=256
+DUCKDB_THREADS=1
+MAX_RETURNED_ROWS=1000
+MAX_QUERY_JOINS=3
+
+# Heavy-operation concurrency
+MAX_CONCURRENT_HEAVY_OPS=2
+HEAVY_OP_ACQUIRE_TIMEOUT_SECONDS=15
+
+# Single-instance in-memory rate limiting
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_WINDOW_SECONDS=60
+RATE_LIMIT_QUERIES_PER_MINUTE=15
+RATE_LIMIT_UPLOADS_PER_MINUTE=10
+RATE_LIMIT_MUTATIONS_PER_MINUTE=20
+RATE_LIMIT_AUTH_FAILURES_PER_MINUTE=30
+RATE_LIMIT_MAX_BUCKETS=10000
+TRUSTED_PROXY_CIDRS=
 ```
+
+### Runtime limits and single-instance deployment notes
+
+- **Excel & CSV safety:** `.xlsx` archives are validated across ingestion, query execution, and relationship detection by streaming actual decompressed bytes (not trusting ZIP headers alone) and streaming-parsing worksheet XML for dimensions, actual cell counts, and merged-cell expansion before `openpyxl` materializes cell objects. CSV inputs are bounded to `MAX_CSV_COLUMNS` (default `500`) before `pandas.read_csv`.
+- **Upload limits:** File uploads are capped at `MAX_FILE_SIZE_MB` (default `5` MiB) via bounded chunked reads, and an ASGI pre-parsing body limit enforces `MAX_FILE_SIZE_MB + UPLOAD_MULTIPART_OVERHEAD_BYTES` (default `5` MiB + `256` KiB) on requests with or without `Content-Length`.
+- **DuckDB execution bounds:** Every query runs in a fresh in-memory DuckDB connection configured with `memory_limit=256MB`, `threads=1`, `max_temp_directory_size=0B`, `enable_external_access=false`, extension auto-install/auto-load/community/unsigned extensions disabled, `lock_configuration=true`, a `10`s interrupt timeout (`504`), a maximum of `3` joins, and bounded result fetching (`MAX_RETURNED_ROWS=1000`, surfaced via `truncated: true` and `X-Result-Truncated: true`). Output-row truncation caps response size only and is not relied upon to prevent intermediate join explosions (which are bounded by join/row/memory/timeout limits).
+- **Concurrency & LLM bounds:** Synchronous Supabase, Groq, pandas, openpyxl, and DuckDB operations run off the FastAPI event loop. Heavy upload and query work is bounded to `MAX_CONCURRENT_HEAVY_OPS=2` concurrent operations per process (returning `503` with `Retry-After` when saturated while `/health` remains responsive). Groq calls use `GROQ_TIMEOUT_SECONDS=30`, `GROQ_MAX_RETRIES=2`, and `GROQ_MAX_OUTPUT_TOKENS=2048`.
+- **Rate limiting (single-process limitation & trusted proxies):** Rate limits (`15`/min queries, `10`/min uploads, `20`/min workspace/key mutations per authenticated user; `30`/min pre-auth/invalid-auth attempts per client IP; `/health` exempt) are stored in bounded, thread-safe process memory (`RATE_LIMIT_MAX_BUCKETS=10000`). Counters are **not** shared across multiple worker processes or replicas and reset on restart — run a single uvicorn worker until a shared store or edge rate limiter is deployed. `X-Forwarded-For` / `X-Real-IP` headers are **ignored** by default (`TRUSTED_PROXY_CIDRS=""`); only set `TRUSTED_PROXY_CIDRS` to the exact IP/CIDR of a trusted reverse proxy that overwrites/appends `X-Forwarded-For`. Always start Uvicorn with `--no-proxy-headers` because Uvicorn enables `ProxyHeadersMiddleware` (`trusted_hosts="127.0.0.1"`) by default, which otherwise rewrites `scope["client"]` from `X-Forwarded-For` before the application's `TRUSTED_PROXY_CIDRS` check runs.
 
 Generate `ENCRYPTION_KEY` once (used to encrypt every user's stored Groq
 key — back it up somewhere safe, losing it makes stored keys
@@ -131,7 +174,7 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 
 Run it:
 ```bash
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --no-proxy-headers
 ```
 
 Check it's alive: `curl http://localhost:8000/health`

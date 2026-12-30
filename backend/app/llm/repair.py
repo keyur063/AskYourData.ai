@@ -249,7 +249,7 @@ def attempt_repair(
 
         # Success!
         logger.info("Repair succeeded on attempt %d", attempt)
-        return {
+        repaired_out: dict[str, Any] = {
             "columns": result["columns"],
             "rows": result["rows"],
             "sql": repaired_sql,
@@ -257,6 +257,10 @@ def attempt_repair(
             "confidence": repaired_ir.get("confidence", 0.0),
             "repaired": True,
         }
+        if result.get("truncated"):
+            repaired_out["truncated"] = True
+            repaired_out["max_returned_rows"] = result.get("max_returned_rows")
+        return repaired_out
 
     # All attempts exhausted
     raise QueryRepairFailed(

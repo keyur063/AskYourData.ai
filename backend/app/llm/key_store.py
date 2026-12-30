@@ -134,8 +134,8 @@ def fetch_key_for_llm(user_id: str) -> tuple[str, str | None]:
         encrypted_bytes = bytes.fromhex(raw)
     except ValueError as exc:
         logger.error(
-            "Stored key for user_id=%s has unexpected encoding: %r (first 20 chars)",
-            user_id, raw[:20],
+            "Stored key for user_id=%s has unexpected encoding err_type=%s",
+            user_id, type(exc).__name__,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
