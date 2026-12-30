@@ -1,0 +1,9 @@
+item_id,order_id,product_category,quantity,line_amount
+ITEM-1,ORD-101,Analytics,2,200.00
+ITEM-2,ORD-101,Security,1,120.00
+ITEM-3,ORD-102,Analytics,3,150.00
+ITEM-4,ORD-103,Storage,1,90.00
+ITEM-5,ORD-104,Security,4,480.00
+ITEM-6,ORD-105,Storage,3,75.00
+ITEM-7,ORD-106,Analytics,2,220.00
+ITEM-8,ORD-107,Security,1,60.00

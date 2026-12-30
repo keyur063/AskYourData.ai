@@ -617,6 +617,10 @@ async def query_workspace(
                     columns_description=columns_description,
                     file_bytes=primary_src.file_bytes,
                     source_sheet=primary_src.source_sheet,
+                    workspace_id=ws_id,
+                    authorized_tables=authorized_workspace_tables,
+                    table_sources=table_sources,
+                    known_relationships=resolved_relationships,
                 )
             return QueryResponse(
                 columns=repaired["columns"],

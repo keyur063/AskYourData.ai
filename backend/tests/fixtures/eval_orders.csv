@@ -1,0 +1,8 @@
+order_id,customer_id,order_status,order_total
+ORD-101,CUST-01,completed,320.00
+ORD-102,CUST-02,completed,150.00
+ORD-103,CUST-01,cancelled,90.00
+ORD-104,CUST-03,completed,480.00
+ORD-105,CUST-04,completed,75.00
+ORD-106,CUST-03,completed,220.00
+ORD-107,CUST-99,completed,60.00

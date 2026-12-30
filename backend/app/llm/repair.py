@@ -172,8 +172,14 @@ def attempt_repair(
                     strict_columns=repaired_has_joins,
                 )
             except JoinSafetyError as exc:
-                last_error = f"Repaired IR failed workspace/join safety: {exc}"
-                logger.warning("Repaired IR failed join safety on attempt %d: %s", attempt, exc)
+                last_error = (
+                    f"Repaired IR failed workspace/join safety ({exc.reason_code})."
+                )
+                logger.warning(
+                    "Repaired IR failed join safety on attempt %d: reason=%s",
+                    attempt,
+                    exc.reason_code,
+                )
                 continue
 
         # Compile
@@ -206,7 +212,17 @@ def attempt_repair(
                 scoped_sources = {t: table_sources[t] for t in needed_tables}
                 result = execute_multi_table_query(repaired_sql, scoped_sources)
             else:
-                if table_sources and repaired_ir["source"] in table_sources:
+                if table_sources is not None:
+                    if repaired_ir["source"] not in table_sources:
+                        last_error = (
+                            "Repaired single-table query referenced a table not "
+                            "authorized for this request."
+                        )
+                        logger.warning(
+                            "Repaired single-table query referenced non-loaded table on attempt %d",
+                            attempt,
+                        )
+                        continue
                     src = table_sources[repaired_ir["source"]]
                     result = execute_query(
                         repaired_sql,

@@ -1,0 +1,7 @@
+customer_id,customer_name,tier,region
+CUST-01,Asha Patel,Enterprise,West
+CUST-02,Ben Carter,Growth,North
+CUST-03,Clara Gomez,Enterprise,North
+CUST-04,David Kim,Starter,South
+CUST-05,Elena Rossi,Growth,East
+CUST-06,Farhan Ali,Starter,West
