@@ -69,6 +69,7 @@ from app.core.security import CurrentUser, require_user
 from app.execution.duckdb_backend import compile_ir, execute_query
 from app.ingestion.excel_parser import parse_excel
 from app.ingestion.schema_inference import infer_schema
+from app.ingestion.storage import authorize_storage_object, build_storage_path
 
 
 # ---------------------------------------------------------------------------
@@ -329,14 +330,29 @@ class FakeSupabaseStore:
         self.storage: dict[str, bytes] = {}
 
     def upload(self, ws: str, h: str, fn: str, raw: bytes) -> str:
-        path = f"{ws}/{h}/{fn}"
+        path = build_storage_path(ws, h, fn)
         self.storage[path] = raw
         return path
 
-    def download(self, path: str) -> bytes:
-        if path not in self.storage:
-            raise FileNotFoundError(f"Mock storage object not found: {path}")
-        return self.storage[path]
+    def download(
+        self,
+        *,
+        workspace_id: str,
+        file_id: str,
+        storage_path: str,
+        expected_content_hash: str,
+        expected_filename: str,
+    ) -> bytes:
+        authorized = authorize_storage_object(
+            workspace_id=workspace_id,
+            file_id=file_id,
+            storage_path=storage_path,
+            expected_content_hash=expected_content_hash,
+            expected_filename=expected_filename,
+        )
+        if authorized.storage_path not in self.storage:
+            raise FileNotFoundError("Mock storage object not found")
+        return self.storage[authorized.storage_path]
 
     def rls_for(self, allowed_workspaces: set[str]) -> FakeSupabaseClient:
         return FakeSupabaseClient(self, allowed_workspaces)

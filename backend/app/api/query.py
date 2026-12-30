@@ -31,7 +31,12 @@ from app.core.security import CurrentUser, require_user
 from app.catalog.service import get_tables, get_table_with_columns
 from app.execution.duckdb_backend import compile_ir, execute_query, ComplexityCapError, FileLoadError
 from app.execution.safety_validator import SQLSafetyError
-from app.ingestion.storage import fetch_file
+from app.ingestion.storage import (
+    StoragePathValidationError,
+    authorize_storage_object,
+    fetch_file,
+    parse_canonical_uuid,
+)
 from app.ir.validator import validate_ir, IRValidationError
 from app.llm.confidence import check_confidence
 from app.llm.planner import plan_query
@@ -130,13 +135,113 @@ async def query_workspace(
             ),
         )
 
-    # --- Step 1: Look up catalog table + columns --------------------------
-    table = get_table_with_columns(ws_id, body.table_id, current_user.jwt)
-    if table is None:
+    # --- Step 1: Look up & verify catalog table + source file (RLS) -------
+    # Authorization and metadata validation MUST succeed before invoking
+    # plan_query or any BYOK LLM call, and before privileged Storage access.
+    requested_table_id = parse_canonical_uuid(body.table_id)
+    if requested_table_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Table not found in this workspace.",
         )
+
+    table = get_table_with_columns(ws_id, requested_table_id, current_user.jwt)
+    if not isinstance(table, dict):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Table not found in this workspace.",
+        )
+
+    returned_table_id = parse_canonical_uuid(table.get("id"))
+    returned_table_ws = parse_canonical_uuid(table.get("workspace_id"))
+    if returned_table_id != requested_table_id or returned_table_ws != ws_id:
+        logger.warning(
+            "Catalog table identity mismatch ws=%s table=%s",
+            ws_id, requested_table_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Table not found in this workspace.",
+        )
+
+    canonical_file_id = parse_canonical_uuid(table.get("file_id"))
+    if canonical_file_id is None:
+        logger.warning(
+            "Catalog table missing valid file_id ws=%s table=%s",
+            ws_id, requested_table_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Source file not found.",
+        )
+
+    from app.core.supabase_client import rls_client
+    try:
+        file_resp = (
+            rls_client(current_user.jwt)
+            .table("files")
+            .select("id, workspace_id, filename, content_hash, storage_path, state")
+            .eq("id", canonical_file_id)
+            .eq("workspace_id", ws_id)
+            .maybe_single()
+            .execute()
+        )
+    except Exception as exc:
+        logger.error(
+            "Source file metadata lookup failed ws=%s table=%s file=%s err_type=%s",
+            ws_id, requested_table_id, canonical_file_id, type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load the source data file. Please try again or re-upload the file.",
+        ) from exc
+
+    file_row = getattr(file_resp, "data", None) if file_resp is not None else None
+    if not isinstance(file_row, dict):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Source file not found.",
+        )
+
+    returned_file_id = parse_canonical_uuid(file_row.get("id"))
+    returned_file_ws = parse_canonical_uuid(file_row.get("workspace_id"))
+    if returned_file_id != canonical_file_id or returned_file_ws != ws_id:
+        logger.warning(
+            "Source file identity mismatch ws=%s table=%s file=%s",
+            ws_id, requested_table_id, canonical_file_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Source file not found.",
+        )
+
+    if file_row.get("state") != "READY":
+        logger.warning(
+            "Source file not in READY state ws=%s table=%s file=%s",
+            ws_id, requested_table_id, canonical_file_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Source file is not ready for querying.",
+        )
+
+    try:
+        authorized_file = authorize_storage_object(
+            workspace_id=ws_id,
+            file_id=canonical_file_id,
+            storage_path=file_row.get("storage_path"),
+            expected_content_hash=file_row.get("content_hash"),
+            expected_filename=file_row.get("filename"),
+        )
+    except StoragePathValidationError as exc:
+        logger.error(
+            "Invalid source file storage metadata ws=%s table=%s file=%s reason=%s",
+            ws_id, requested_table_id, canonical_file_id, exc.reason_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load the source data file. Please re-upload the file.",
+        ) from exc
 
     table_name = table["name"]
     columns = table.get("columns", [])
@@ -190,36 +295,19 @@ async def query_workspace(
     # --- Step 5: Compile IR → SQL (L4.3) ----------------------------------
     sql = compile_ir(ir)
 
-    # --- Step 6: Fetch CSV from Supabase Storage --------------------------
-    file_id = table.get("file_id") or table.get("file_id")
-    if not file_id:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Table has no associated file.",
-        )
-
-    # Look up the file's storage_path
-    from app.core.supabase_client import rls_client
-    file_resp = (
-        rls_client(current_user.jwt)
-        .table("files")
-        .select("storage_path")
-        .eq("id", str(file_id))
-        .maybe_single()
-        .execute()
-    )
-    if file_resp.data is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Source file not found.",
-        )
-
+    # --- Step 6: Fetch source file from Supabase Storage ------------------
     try:
-        file_bytes = fetch_file(file_resp.data["storage_path"])
+        file_bytes = fetch_file(
+            workspace_id=authorized_file.workspace_id,
+            file_id=authorized_file.file_id,
+            storage_path=authorized_file.storage_path,
+            expected_content_hash=authorized_file.content_hash,
+            expected_filename=authorized_file.filename,
+        )
     except Exception as exc:
         logger.error(
-            "Source file fetch failed ws=%s table=%s path=%s: %s",
-            ws_id, body.table_id, file_resp.data["storage_path"], exc,
+            "Source file fetch failed ws=%s table=%s file=%s err_type=%s",
+            ws_id, requested_table_id, canonical_file_id, type(exc).__name__,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -231,11 +319,11 @@ async def query_workspace(
         result = execute_query(sql, file_bytes, source_sheet=source_sheet)
     except (FileLoadError, OSError, duckdb.IOException) as exc:
         # File I/O / parse failure — the LLM cannot fix these, so never invoke
-        # the repair loop. Log the full detail server-side only and return a
-        # clean message with no filesystem paths.
+        # the repair loop. Log safe structured metadata only and return a
+        # clean message with no filesystem paths or parser payloads.
         logger.error(
-            "File load failed ws=%s table=%s sheet=%s: %s",
-            ws_id, body.table_id, source_sheet, exc,
+            "File load failed ws=%s table=%s file=%s err_type=%s",
+            ws_id, requested_table_id, canonical_file_id, type(exc).__name__,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -275,8 +363,8 @@ async def query_workspace(
             )
         except (FileLoadError, OSError, duckdb.IOException) as io_err:
             logger.error(
-                "File load failed during repair ws=%s table=%s sheet=%s: %s",
-                ws_id, body.table_id, source_sheet, io_err,
+                "File load failed during repair ws=%s table=%s file=%s err_type=%s",
+                ws_id, requested_table_id, canonical_file_id, type(io_err).__name__,
             )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

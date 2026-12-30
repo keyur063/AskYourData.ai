@@ -809,9 +809,10 @@ class TestMissingFilesAndResourceLimits:
         ws_id = str(uuid4())
         store = FakeSupabaseStore()
         _t1, _t2, f1, f2 = self._seed_two_tables_and_existing_rel(store, ws_id)
+        h1, h2 = "1" * 64, "2" * 64
         store.tables["files"].extend([
-            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": "h1", "storage_path": f"{ws_id}/h1/orders.csv", "size_bytes": 100, "state": "READY"},
-            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": "h2", "storage_path": f"{ws_id}/h2/customers.csv", "size_bytes": 100, "state": "READY"},
+            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": h1, "storage_path": f"{ws_id}/{h1}/orders.csv", "size_bytes": 100, "state": "READY"},
+            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": h2, "storage_path": f"{ws_id}/{h2}/customers.csv", "size_bytes": 100, "state": "READY"},
         ])
 
         with (
@@ -832,11 +833,12 @@ class TestMissingFilesAndResourceLimits:
         store = FakeSupabaseStore()
         _t1, _t2, f1, f2 = self._seed_two_tables_and_existing_rel(store, ws_id)
         # Declare f2 larger than 5 MB default cap -> fetch_file must NOT even be called for f2!
+        h1, h2 = "1" * 64, "2" * 64
         store.tables["files"].extend([
-            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": "h1", "storage_path": f"{ws_id}/h1/orders.csv", "size_bytes": 80, "state": "READY"},
-            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": "h2", "storage_path": f"{ws_id}/h2/customers.csv", "size_bytes": 50 * 1024 * 1024, "state": "READY"},
+            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": h1, "storage_path": f"{ws_id}/{h1}/orders.csv", "size_bytes": 80, "state": "READY"},
+            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": h2, "storage_path": f"{ws_id}/{h2}/customers.csv", "size_bytes": 50 * 1024 * 1024, "state": "READY"},
         ])
-        store.storage[f"{ws_id}/h1/orders.csv"] = b"customer_id\nC1\nC2\nC3\nC4\nC5\n"
+        store.storage[f"{ws_id}/{h1}/orders.csv"] = b"customer_id\nC1\nC2\nC3\nC4\nC5\n"
 
         with (
             patch("app.catalog.relationship_detection.rls_client", return_value=store.rls_for({ws_id})),
@@ -875,11 +877,12 @@ class TestMissingFilesAndResourceLimits:
         store = FakeSupabaseStore()
         t1, t2 = str(uuid4()), str(uuid4())
         f1, f2 = str(uuid4()), str(uuid4())
-        p1 = store.upload(ws_id, "h1", "orders.csv", b"customer_id\nC001\nC002\nC003\nC004\nC005\n")
-        p2 = store.upload(ws_id, "h2", "customers.xlsx", xlsx_bytes)
+        h1, h2 = "1" * 64, "2" * 64
+        p1 = store.upload(ws_id, h1, "orders.csv", b"customer_id\nC001\nC002\nC003\nC004\nC005\n")
+        p2 = store.upload(ws_id, h2, "customers.xlsx", xlsx_bytes)
         store.tables["files"].extend([
-            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": "h1", "storage_path": p1, "size_bytes": 60, "state": "READY"},
-            {"id": f2, "workspace_id": ws_id, "filename": "customers.xlsx", "content_hash": "h2", "storage_path": p2, "size_bytes": len(xlsx_bytes), "state": "READY"},
+            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": h1, "storage_path": p1, "size_bytes": 60, "state": "READY"},
+            {"id": f2, "workspace_id": ws_id, "filename": "customers.xlsx", "content_hash": h2, "storage_path": p2, "size_bytes": len(xlsx_bytes), "state": "READY"},
         ])
         tables = [
             _tbl("orders", [("customer_id", "text")], workspace_id=ws_id, table_id=t1, file_id=f1),
@@ -968,11 +971,12 @@ class TestPersistenceAndConcurrencySafety:
             "detection_method": "name_similarity",
             "confirmed": False,
         })
-        p1 = store.upload(ws_id, "h1", "orders.csv", b"customer_id\nA1\nA2\nA3\nA4\nA5\n")
-        p2 = store.upload(ws_id, "h2", "customers.csv", b"customer_id\nZ1\nZ2\nZ3\nZ4\nZ5\n")
+        h1, h2 = "1" * 64, "2" * 64
+        p1 = store.upload(ws_id, h1, "orders.csv", b"customer_id\nA1\nA2\nA3\nA4\nA5\n")
+        p2 = store.upload(ws_id, h2, "customers.csv", b"customer_id\nZ1\nZ2\nZ3\nZ4\nZ5\n")
         store.tables["files"].extend([
-            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": "h1", "storage_path": p1, "size_bytes": 40, "state": "READY"},
-            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": "h2", "storage_path": p2, "size_bytes": 40, "state": "READY"},
+            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": h1, "storage_path": p1, "size_bytes": 40, "state": "READY"},
+            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": h2, "storage_path": p2, "size_bytes": 40, "state": "READY"},
         ])
 
         with (
@@ -1414,15 +1418,16 @@ class TestCrossFormatSecurityAndIdempotency:
     @pytest.mark.parametrize(
         "bad_file_row_fn",
         [
-            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "abc123", "storage_path": f"{ws_b}/abc123/customers.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "abc123", "storage_path": f"{ws_a}/../{ws_b}/customers.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "abc123", "storage_path": f"/{ws_a}/abc123/customers.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "abc123", "storage_path": f"{ws_a}\\abc123\\customers.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "abc123", "storage_path": f"{ws_a}/abc123/other_name.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "abc123", "storage_path": f"{ws_a}/differenthash/customers.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": None, "storage_path": f"{ws_a}/abc123/customers.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": None, "content_hash": "abc123", "storage_path": f"{ws_a}/abc123/customers.csv", "state": "READY"},
-            lambda ws_a, ws_b: {"filename": "../customers.csv", "content_hash": "abc123", "storage_path": f"{ws_a}/abc123/../customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "b" * 64, "storage_path": f"{ws_b}/{'b' * 64}/customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "b" * 64, "storage_path": f"{ws_a}/../{ws_b}/customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "b" * 64, "storage_path": f"/{ws_a}/{'b' * 64}/customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "b" * 64, "storage_path": f"{ws_a}\\{'b' * 64}\\customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "b" * 64, "storage_path": f"{ws_a}/{'b' * 64}/other_name.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "b" * 64, "storage_path": f"{ws_a}/{'c' * 64}/customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": "not_a_sha256_digest", "storage_path": f"{ws_a}/not_a_sha256_digest/customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "customers.csv", "content_hash": None, "storage_path": f"{ws_a}/{'b' * 64}/customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": None, "content_hash": "b" * 64, "storage_path": f"{ws_a}/{'b' * 64}/customers.csv", "state": "READY"},
+            lambda ws_a, ws_b: {"filename": "../customers.csv", "content_hash": "b" * 64, "storage_path": f"{ws_a}/{'b' * 64}/../customers.csv", "state": "READY"},
         ],
     )
     def test_unauthorized_or_malformed_storage_path_rejected_before_fetch(self, bad_file_row_fn):
@@ -1430,6 +1435,7 @@ class TestCrossFormatSecurityAndIdempotency:
         ws_b = str(uuid4())
         t1, t2 = str(uuid4()), str(uuid4())
         f1, f2 = str(uuid4()), str(uuid4())
+        ok_hash = "a" * 64
 
         store = FakeSupabaseStore()
         store.tables["catalog_tables"].extend([
@@ -1442,7 +1448,7 @@ class TestCrossFormatSecurityAndIdempotency:
         ])
         bad_row = {"id": f2, "workspace_id": ws_a, "size_bytes": 50, **bad_file_row_fn(ws_a, ws_b)}
         store.tables["files"].extend([
-            {"id": f1, "workspace_id": ws_a, "filename": "orders.csv", "content_hash": "okhash", "storage_path": f"{ws_a}/okhash/orders.csv", "size_bytes": 50, "state": "READY"},
+            {"id": f1, "workspace_id": ws_a, "filename": "orders.csv", "content_hash": ok_hash, "storage_path": f"{ws_a}/{ok_hash}/orders.csv", "size_bytes": 50, "state": "READY"},
             bad_row,
         ])
 
@@ -1468,9 +1474,10 @@ class TestCrossFormatSecurityAndIdempotency:
             {"id": "c1", "workspace_id": ws_a, "table_id": t1, "name": "customer_id", "data_type": "text"},
             {"id": "c2", "workspace_id": ws_a, "table_id": t2, "name": "customer_id", "data_type": "text"},
         ])
+        h1, h2 = "1" * 64, "2" * 64
         store.tables["files"].extend([
-            {"id": f1, "workspace_id": ws_a, "filename": "orders.csv", "content_hash": "h1", "storage_path": f"{ws_a}/h1/orders.csv", "size_bytes": 50, "state": None},
-            {"id": f2, "workspace_id": ws_a, "filename": "customers.csv", "content_hash": "h2", "storage_path": f"{ws_a}/h2/customers.csv", "size_bytes": 50, "state": "PROCESSING"},
+            {"id": f1, "workspace_id": ws_a, "filename": "orders.csv", "content_hash": h1, "storage_path": f"{ws_a}/{h1}/orders.csv", "size_bytes": 50, "state": None},
+            {"id": f2, "workspace_id": ws_a, "filename": "customers.csv", "content_hash": h2, "storage_path": f"{ws_a}/{h2}/customers.csv", "size_bytes": 50, "state": "PROCESSING"},
         ])
 
         with (
@@ -1499,22 +1506,23 @@ class TestCrossFormatSecurityAndIdempotency:
             {"id": "c1", "workspace_id": ws_id, "table_id": t1, "name": "customer_id", "data_type": "text"},
             {"id": "c2", "workspace_id": ws_id, "table_id": t2, "name": "customer_id", "data_type": "text"},
         ])
+        h1, h2 = "1" * 64, "2" * 64
         p1 = store.upload(
             ws_id,
-            "h1",
+            h1,
             "orders.csv",
             f"customer_id\n{secret_a}_1\n{secret_a}_2\n{secret_a}_3\n".encode(),
         )
         # Malformed CSV bytes containing secret_b that trigger pandas ParserError
         p2 = store.upload(
             ws_id,
-            "h2",
+            h2,
             "customers.csv",
             f'customer_id\n"{secret_b}_unclosed_quote\n1,2,3,4\n'.encode(),
         )
         store.tables["files"].extend([
-            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": "h1", "storage_path": p1, "size_bytes": 80, "state": "READY"},
-            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": "h2", "storage_path": p2, "size_bytes": 80, "state": "READY"},
+            {"id": f1, "workspace_id": ws_id, "filename": "orders.csv", "content_hash": h1, "storage_path": p1, "size_bytes": 80, "state": "READY"},
+            {"id": f2, "workspace_id": ws_id, "filename": "customers.csv", "content_hash": h2, "storage_path": p2, "size_bytes": 80, "state": "READY"},
         ])
 
         with (

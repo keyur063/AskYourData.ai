@@ -111,27 +111,56 @@ class TestWriteIntentEndpoint:
             app.dependency_overrides.clear()
 
     def test_safe_question_not_blocked(self):
-        """A normal read question must reach the planner (not blocked)."""
+        """A normal read question with valid authorized metadata reaches the planner."""
         from app.llm.provider_interface import LLMProviderError
+
+        ws_id = "00000000-0000-0000-0000-000000000001"
+        table_id = "00000000-0000-0000-0000-000000000002"
+        file_id = "00000000-0000-0000-0000-000000000003"
+        digest = "a" * 64
+
+        mock_rls = MagicMock()
+        (
+            mock_rls.table.return_value
+            .select.return_value
+            .eq.return_value
+            .eq.return_value
+            .maybe_single.return_value
+            .execute.return_value
+        ).data = {
+            "id": file_id,
+            "workspace_id": ws_id,
+            "filename": "sales.csv",
+            "content_hash": digest,
+            "storage_path": f"{ws_id}/{digest}/sales.csv",
+            "state": "READY",
+        }
 
         client, app, require_user = self._make_client_with_auth()
         try:
-            with patch("app.api.query.get_table_with_columns") as mock_catalog:
+            with (
+                patch("app.api.query.get_table_with_columns") as mock_catalog,
+                patch("app.core.supabase_client.rls_client", return_value=mock_rls),
+                patch("app.api.query.plan_query") as mock_planner,
+            ):
                 mock_catalog.return_value = {
+                    "id": table_id,
+                    "workspace_id": ws_id,
+                    "file_id": file_id,
                     "name": "sales",
                     "columns": [{"name": "region", "data_type": "text"}],
                 }
-                with patch("app.api.query.plan_query") as mock_planner:
-                    mock_planner.side_effect = LLMProviderError("no key")
-                    resp = client.post(
-                        "/workspaces/00000000-0000-0000-0000-000000000001/query",
-                        json={
-                            "question": "total quantity by region",
-                            "table_id": "00000000-0000-0000-0000-000000000002",
-                        },
-                    )
-                    # Planner was called — question was NOT blocked
-                    mock_planner.assert_called_once()
+                mock_planner.side_effect = LLMProviderError("no key")
+                resp = client.post(
+                    f"/workspaces/{ws_id}/query",
+                    json={
+                        "question": "total quantity by region",
+                        "table_id": table_id,
+                    },
+                )
+                assert resp.status_code == 502
+                # Planner was called — question was NOT blocked
+                mock_planner.assert_called_once()
         finally:
             app.dependency_overrides.clear()
 

@@ -49,7 +49,11 @@ from app.core.supabase_client import rls_client, service_client
 from app.ingestion.excel_parser import parse_excel
 from app.ingestion.parser import parse_csv
 from app.ingestion.schema_inference import infer_schema
-from app.ingestion.storage import upload_file
+from app.ingestion.storage import (
+    StoragePathValidationError,
+    upload_file,
+    validate_upload_filename,
+)
 from app.ingestion.validators import validate_upload
 from app.catalog.relationship_detection import detect_and_persist_relationships
 from app.catalog.service import create_catalog_entry
@@ -152,9 +156,16 @@ async def upload_file_endpoint(
             detail="Workspace not found or you are not a member.",
         )
 
-    # ── 1. Validate (extension, size) ────────────────────────────────────
+    # ── 1. Validate (filename, extension, size) ──────────────────────────
     raw, ext = await validate_upload(file)
-    filename = file.filename or f"upload{ext}"
+    try:
+        filename = validate_upload_filename(file.filename)
+    except StoragePathValidationError as exc:
+        logger.warning("upload filename rejected ws=%s reason=%s", ws_id, exc.reason_code)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
     # ── 2. Parse file into (sheet_name, DataFrame) pairs ─────────────────
     if ext == ".xlsx":
@@ -192,8 +203,17 @@ async def upload_file_endpoint(
     # ── 5. Upload to Supabase Storage ────────────────────────────────────
     try:
         storage_path = upload_file(ws_id, content_hash, filename, raw)
+    except StoragePathValidationError as exc:
+        logger.warning(
+            "storage path validation failed ws=%s reason=%s",
+            ws_id, exc.reason_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
-        logger.error("storage upload failed ws=%s err=%s", ws_id, exc)
+        logger.error("storage upload failed ws=%s err_type=%s", ws_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to upload file to storage.",

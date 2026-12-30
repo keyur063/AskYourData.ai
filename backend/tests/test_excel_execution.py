@@ -186,15 +186,29 @@ def _make_test_client() -> TestClient:
     return TestClient(app)
 
 
-def _mock_file_lookup(storage_path: str = "ws/hash/test.xlsx"):
+def _mock_file_lookup(
+    workspace_id: str,
+    file_id: str,
+    filename: str = "test.xlsx",
+    content_hash: str = "a" * 64,
+    state: str = "READY",
+):
     mock_rls = MagicMock()
     (
         mock_rls.table.return_value
         .select.return_value
         .eq.return_value
+        .eq.return_value
         .maybe_single.return_value
         .execute.return_value
-    ).data = {"storage_path": storage_path}
+    ).data = {
+        "id": file_id,
+        "workspace_id": workspace_id,
+        "filename": filename,
+        "content_hash": content_hash,
+        "storage_path": f"{workspace_id}/{content_hash}/{filename}",
+        "state": state,
+    }
     return mock_rls
 
 
@@ -227,9 +241,13 @@ class TestQueryErrorHandlingAndSanitization:
         mock_fetch_file,
         mock_repair,
     ):
+        ws_id = str(uuid4())
+        table_id = str(uuid4())
+        file_id = str(uuid4())
         mock_get_table.return_value = {
-            "id": str(uuid4()),
-            "file_id": str(uuid4()),
+            "id": table_id,
+            "workspace_id": ws_id,
+            "file_id": file_id,
             "name": "test_multitable_products",
             "source_sheet": "Products",
             "columns": [{"name": "unit_price", "data_type": "decimal"}],
@@ -242,14 +260,14 @@ class TestQueryErrorHandlingAndSanitization:
             "metrics": [{"column": "unit_price", "aggregation": "AVG"}],
             "confidence": 0.95,
         }
-        mock_rls_client.return_value = _mock_file_lookup()
+        mock_rls_client.return_value = _mock_file_lookup(ws_id, file_id)
         # Return corrupt bytes so _load_dataframe_from_bytes raises FileLoadError
         mock_fetch_file.return_value = b"corrupt-xlsx-bytes"
 
         client = _make_test_client()
         resp = client.post(
-            f"/workspaces/{uuid4()}/query",
-            json={"question": "average unit price", "table_id": str(uuid4())},
+            f"/workspaces/{ws_id}/query",
+            json={"question": "average unit price", "table_id": table_id},
         )
 
         assert resp.status_code == 500
@@ -272,9 +290,13 @@ class TestQueryErrorHandlingAndSanitization:
         mock_fetch_file,
         mock_repair,
     ):
+        ws_id = str(uuid4())
+        table_id = str(uuid4())
+        file_id = str(uuid4())
         mock_get_table.return_value = {
-            "id": str(uuid4()),
-            "file_id": str(uuid4()),
+            "id": table_id,
+            "workspace_id": ws_id,
+            "file_id": file_id,
             "name": "sales",
             "source_sheet": None,
             "columns": [{"name": "price", "data_type": "decimal"}],
@@ -287,13 +309,13 @@ class TestQueryErrorHandlingAndSanitization:
             "metrics": [{"column": "price", "aggregation": "AVG"}],
             "confidence": 0.95,
         }
-        mock_rls_client.return_value = _mock_file_lookup()
+        mock_rls_client.return_value = _mock_file_lookup(ws_id, file_id, filename="sales.csv")
         mock_fetch_file.side_effect = RuntimeError("Storage error at C:/Users/DELL/Temp/x")
 
         client = _make_test_client()
         resp = client.post(
-            f"/workspaces/{uuid4()}/query",
-            json={"question": "average price", "table_id": str(uuid4())},
+            f"/workspaces/{ws_id}/query",
+            json={"question": "average price", "table_id": table_id},
         )
 
         assert resp.status_code == 500
@@ -314,9 +336,13 @@ class TestQueryErrorHandlingAndSanitization:
         mock_fetch_file,
         mock_repair,
     ):
+        ws_id = str(uuid4())
+        table_id = str(uuid4())
+        file_id = str(uuid4())
         mock_get_table.return_value = {
-            "id": str(uuid4()),
-            "file_id": str(uuid4()),
+            "id": table_id,
+            "workspace_id": ws_id,
+            "file_id": file_id,
             "name": "test_multitable_products",
             "source_sheet": "Products",
             "columns": [{"name": "unit_price", "data_type": "decimal"}],
@@ -330,7 +356,7 @@ class TestQueryErrorHandlingAndSanitization:
             "metrics": [{"column": "nonexistent_col", "aggregation": "AVG"}],
             "confidence": 0.95,
         }
-        mock_rls_client.return_value = _mock_file_lookup()
+        mock_rls_client.return_value = _mock_file_lookup(ws_id, file_id)
         mock_fetch_file.return_value = _MULTITABLE_BYTES
         mock_repair.side_effect = QueryRepairFailed(
             original_sql='SELECT AVG("nonexistent_col") FROM "data"',
@@ -340,8 +366,8 @@ class TestQueryErrorHandlingAndSanitization:
 
         client = _make_test_client()
         resp = client.post(
-            f"/workspaces/{uuid4()}/query",
-            json={"question": "average unit price", "table_id": str(uuid4())},
+            f"/workspaces/{ws_id}/query",
+            json={"question": "average unit price", "table_id": table_id},
         )
 
         assert resp.status_code == 422

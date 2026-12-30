@@ -88,6 +88,7 @@ frontend/app/
   2. `db/schema-phase2-delta.sql` — Phase 2 `relationships` table and RLS policy
   3. `db/schema-phase2-catalog-tables-source-sheet.sql` — nullable `catalog_tables.source_sheet` column for Excel worksheet tracking
   4. `db/schema-phase2-relationships-workspace-fk.sql` — workspace-scoped composite foreign keys on `relationships`
+  5. `db/schema-phase2-catalog-tables-file-workspace-fk.sql` — workspace-scoped composite foreign key from `catalog_tables` to `files`
 - A Groq API key from [console.groq.com](https://console.groq.com) — each
   user of the app provides their own; you'll need one for your own testing
 

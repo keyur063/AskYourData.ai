@@ -116,7 +116,12 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.supabase_client import rls_client
 from app.ingestion.excel_parser import _sheet_to_dataframe
-from app.ingestion.storage import fetch_file
+from app.ingestion.storage import (
+    StoragePathValidationError,
+    fetch_file,
+    validate_canonical_uuid,
+    validate_workspace_storage_path,
+)
 
 logger = get_logger(__name__)
 
@@ -149,7 +154,6 @@ _AUTOMATED_DETECTION_METHODS: tuple[str, str] = (
     DETECTION_METHOD_NAME_SIMILARITY,
     DETECTION_METHOD_VALUE_OVERLAP,
 )
-_STORAGE_HASH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Generic non-key columns that must NEVER produce relationships.
 GENERIC_NON_KEY_NAMES: frozenset[str] = frozenset({
@@ -1235,49 +1239,22 @@ def _validate_workspace_storage_path(
 ) -> str:
     """Verify `storage_path` matches `{workspace_id}/{content_hash}/{filename}`.
 
-    Fails closed on missing, malformed, or mismatched `content_hash`,
-    `filename`, or `workspace_id` metadata before `fetch_file` is invoked.
+    Delegates to the centralized `app.ingestion.storage.validate_workspace_storage_path`
+    policy and translates `StoragePathValidationError` into
+    `RelationshipDetectionError` before `fetch_file` is invoked.
     """
     ws_id = str(workspace_id)
-    if (
-        not isinstance(expected_content_hash, str)
-        or not expected_content_hash
-        or not _STORAGE_HASH_SEGMENT_RE.fullmatch(expected_content_hash)
-    ):
-        raise RelationshipDetectionError(
-            f"Missing or malformed file content_hash metadata for workspace {ws_id}."
+    try:
+        return validate_workspace_storage_path(
+            ws_id,
+            storage_path,
+            expected_content_hash=expected_content_hash,
+            expected_filename=expected_filename,
         )
-
-    if (
-        not isinstance(expected_filename, str)
-        or not expected_filename
-        or "\x00" in expected_filename
-        or "/" in expected_filename
-        or "\\" in expected_filename
-        or expected_filename in (".", "..")
-    ):
+    except StoragePathValidationError as exc:
         raise RelationshipDetectionError(
-            f"Missing or malformed file filename metadata for workspace {ws_id}."
-        )
-
-    if (
-        not isinstance(storage_path, str)
-        or not storage_path
-        or "\x00" in storage_path
-        or "\\" in storage_path
-        or storage_path.startswith("/")
-    ):
-        raise RelationshipDetectionError(
-            f"Invalid storage path metadata for workspace {ws_id}."
-        )
-
-    expected_path = f"{ws_id}/{expected_content_hash}/{expected_filename}"
-    if storage_path != expected_path:
-        raise RelationshipDetectionError(
-            f"Unauthorized or mismatched storage path for workspace {ws_id}."
-        )
-
-    return storage_path
+            f"Invalid or unauthorized storage metadata for workspace {ws_id} ({exc.reason_code})."
+        ) from exc
 
 
 def _preflight_excel_zip(
@@ -1458,9 +1435,19 @@ def _load_candidate_table_dataframes(
     needed_file_ids = set(tables_by_file.keys())
     files_by_id: dict[str, dict] = {}
     for row in files_resp.data or []:
-        fid = str(row.get("id", ""))
+        raw_fid = row.get("id")
+        fid = str(raw_fid) if raw_fid is not None else ""
         if fid not in needed_file_ids:
             continue
+        try:
+            validate_canonical_uuid(
+                raw_fid if isinstance(raw_fid, str) else None,
+                field="file_id",
+            )
+        except StoragePathValidationError as exc:
+            raise RelationshipDetectionError(
+                f"Invalid file identifier metadata for workspace {ws_id}."
+            ) from exc
         if str(row.get("workspace_id")) != ws_id:
             raise RelationshipDetectionError(
                 f"Cross-workspace file record rejected for workspace {ws_id}."
@@ -1526,7 +1513,17 @@ def _load_candidate_table_dataframes(
 
         storage_path = str(file_row["storage_path"])
         try:
-            raw_bytes = fetch_file(storage_path)
+            raw_bytes = fetch_file(
+                workspace_id=ws_id,
+                file_id=fid,
+                storage_path=storage_path,
+                expected_content_hash=str(file_row["content_hash"]),
+                expected_filename=str(file_row["filename"]),
+            )
+        except StoragePathValidationError as exc:
+            raise RelationshipDetectionError(
+                f"Unauthorized file retrieval metadata rejected for workspace {ws_id} ({exc.reason_code})."
+            ) from exc
         except Exception as exc:
             logger.warning(
                 "Could not fetch historical file=%s ws=%s err_type=%s; preserving inconclusive status.",
