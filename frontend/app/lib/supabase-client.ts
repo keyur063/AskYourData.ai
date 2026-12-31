@@ -1,26 +1,17 @@
 /**
  * Browser-side Supabase client (uses the anon/public key).
  *
- * Import this in Client Components and browser-only code.
- * For Server Components / Route Handlers, use the SSR client below.
- *
- * Reads from NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY —
- * both are populated by you in .env.local (see .env.local.example).
- * Never hardcode the values here.
+ * Reads validated NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY
+ * via `./env`. Never hardcode credentials or service-role keys in frontend code.
  */
-import { createBrowserClient } from '@supabase/ssr'
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-
-if (!supabaseUrl || !supabaseAnonKey) {
-  throw new Error(
-    'NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY must be set in .env.local'
-  )
-}
+import { createBrowserClient } from "@supabase/ssr";
+import { publicEnv } from "./env";
 
 /**
  * Browser Supabase client — singleton, safe to call at module level.
- * Uses RLS via the user's session cookie/token automatically.
+ * Uses RLS via the user's session token automatically.
  */
-export const supabase = createBrowserClient(supabaseUrl, supabaseAnonKey)
+export const supabase = createBrowserClient(
+  publicEnv.supabaseUrl,
+  publicEnv.supabaseAnonKey
+);

@@ -119,15 +119,20 @@ _WRITE_INTENT_RE = re.compile(
 )
 
 # Strip server filesystem paths (Windows drive paths & Unix system/temp paths)
-# before returning any error string to the client.
+# and accidental credential/token patterns before returning any error string.
 _SERVER_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/][^\s'\"<>|]+|/(?:tmp|var|home|Users|app|opt|etc|usr|private)[/][^\s'\"<>|]+)"
+)
+_SENSITIVE_TOKEN_RE = re.compile(
+    r"(?:gsk_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)*|postgres(?:ql)?://[^\s'\"<>]+|Bearer\s+[A-Za-z0-9._~+/-]+=*)",
+    re.IGNORECASE,
 )
 
 
 def _sanitize_error_for_client(message: str) -> str:
-    """Remove server filesystem paths from an error message before returning it."""
-    return _SERVER_PATH_RE.sub("[redacted-path]", message)
+    """Remove server filesystem paths and credential tokens before returning to client."""
+    cleaned = _SERVER_PATH_RE.sub("[redacted-path]", message)
+    return _SENSITIVE_TOKEN_RE.sub("[redacted-secret]", cleaned)
 
 
 def _authorize_workspace_file(

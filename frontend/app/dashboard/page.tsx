@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/app/lib/supabase-client";
-import { apiClient } from "@/app/lib/api-client";
+import { ApiError, apiClient } from "@/app/lib/api-client";
 
 interface Workspace {
   id: string;
@@ -14,6 +14,7 @@ interface Workspace {
 
 export default function DashboardPage() {
   const router = useRouter();
+  const [authReady, setAuthReady] = useState(false);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -26,21 +27,54 @@ export default function DashboardPage() {
       const ws = await apiClient.get<Workspace[]>("/workspaces");
       setWorkspaces(ws);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load workspaces");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [router]);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (!session) {
+    let active = true;
+    supabase.auth
+      .getSession()
+      .then(({ data: { session } }) => {
+        if (!active) return;
+        if (!session) {
+          router.replace("/login");
+          return;
+        }
+        setAuthReady(true);
+        loadWorkspaces();
+      })
+      .catch(() => {
+        if (active) router.replace("/login");
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || !session) {
         router.replace("/login");
-        return;
       }
-      loadWorkspaces();
     });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, [router, loadWorkspaces]);
+
+  if (!authReady) {
+    return (
+      <div className="flex min-h-full flex-1 items-center justify-center">
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+      </div>
+    );
+  }
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();

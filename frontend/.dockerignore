@@ -1,0 +1,17 @@
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+.git
+.git/
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+*.log
+AGENTS.md
+CLAUDE.md
+.DS_Store
+Thumbs.db

@@ -110,15 +110,17 @@ pip install -r requirements.txt
 
 Copy `.env.example` to `.env` and fill in:
 ```text
+APP_ENV=development
+CORS_ALLOWED_ORIGINS=
 SUPABASE_URL=
 SUPABASE_ANON_KEY=
 SUPABASE_SERVICE_ROLE_KEY=
 DATABASE_URL=
+ENCRYPTION_KEY=
 GROQ_BASE_URL=https://api.groq.com/openai/v1
 GROQ_TIMEOUT_SECONDS=30
 GROQ_MAX_RETRIES=2
 GROQ_MAX_OUTPUT_TOKENS=2048
-ENCRYPTION_KEY=
 
 # Upload, CSV & Excel safety limits
 MAX_FILE_SIZE_MB=5
@@ -181,6 +183,8 @@ Check it's alive: `curl http://localhost:8000/health`
 
 ### 3. Frontend setup
 
+Requires Node.js `>=20.9.0 <23` (Node.js **22 LTS** recommended for production; see `frontend/.nvmrc`).
+
 ```bash
 cd frontend
 npm install
@@ -193,7 +197,15 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=
 NEXT_PUBLIC_API_URL=http://localhost:8000
 ```
 
-Run it:
+> **Security note:** Every `NEXT_PUBLIC_*` variable is compiled into the browser bundle. Never place `SUPABASE_SERVICE_ROLE_KEY`, `ENCRYPTION_KEY`, `DATABASE_URL`, or any Groq API key in `frontend/.env.local` or prefix them with `NEXT_PUBLIC_`. Production builds (`npm run build`) fail fast if any required `NEXT_PUBLIC_*` variable is missing (no silent `http://localhost:8000` fallback) or if a `service_role` key is detected.
+
+Type-check and build:
+```bash
+npm run typecheck
+npm run build
+```
+
+Run in local dev:
 ```bash
 npm run dev
 ```
@@ -202,10 +214,71 @@ Visit `http://localhost:3000`.
 
 ### 4. First use
 
-1. Sign up / log in.
+1. Sign up / log in (confirm your email first if Supabase email confirmation is enabled).
 2. Go to **Settings**, add your Groq API key.
-3. Create a workspace, upload a CSV.
+3. Create a workspace, upload a CSV or Excel (`.xlsx`) workbook.
 4. Ask a question about it in the chat interface.
+
+---
+
+## Production packaging and deployment guide
+
+### 1. Required production environment variables
+
+**Backend (required in `APP_ENV=production` — startup fails fast if missing or invalid):**
+- `APP_ENV` — must be set to `production` (disables `/docs`, `/redoc`, `/openapi.json`, and `/auth-test`).
+- `SUPABASE_URL` — `https://<project-ref>.supabase.co` (HTTPS, non-localhost).
+- `SUPABASE_ANON_KEY` — Supabase public `anon` JWT (verified distinct from `service_role`).
+- `SUPABASE_SERVICE_ROLE_KEY` — Supabase `service_role` JWT (backend-only; never expose to frontend).
+- `ENCRYPTION_KEY` — 32-byte URL-safe base64 Fernet key used to encrypt per-user BYOK Groq keys at rest. **Back this key up securely in a secret manager / offline vault before accepting user traffic** — losing or rotating it without a key-migration procedure makes all stored user Groq keys permanently unrecoverable.
+- `CORS_ALLOWED_ORIGINS` — comma-separated list of explicit `https://` frontend origins (e.g. `https://app.yourdomain.com`). Wildcards (`*`) and `localhost` origins are rejected in production.
+- *(Optional / defaulted)* `PORT` (defaults to `8000`), `GROQ_BASE_URL` (defaults to `https://api.groq.com/openai/v1`; **no shared `GROQ_API_KEY` exists — BYOK is preserved**), `TRUSTED_PROXY_CIDRS` (defaults to empty `""`), and the Session 2 resource/rate-limit settings above.
+
+**Frontend (required at build and runtime):**
+- `NEXT_PUBLIC_SUPABASE_URL` — `https://<project-ref>.supabase.co`.
+- `NEXT_PUBLIC_SUPABASE_ANON_KEY` — Supabase public `anon` key only.
+- `NEXT_PUBLIC_API_URL` — public HTTPS URL of the FastAPI backend (e.g. `https://api.yourdomain.com`; no silent localhost fallback in production).
+
+### 2. Backend Docker build and run
+
+Always build `backend/Dockerfile` from the **repository root** (`.`) so `schemas/query-ir.schema.json` and `backend/app/` (including LLM prompts and output schemas) are packaged together while `.dockerignore` excludes `.env*`, `.venv`, `.git`, caches, tests, `frontend/`, and local datasets:
+
+```bash
+# Build from repository root
+docker build -f backend/Dockerfile -t askyourdata-backend:latest .
+
+# Run in production mode (pass secrets via secret manager or runtime env, never bake into image)
+docker run --rm -p 8000:8000 \
+  -e APP_ENV=production \
+  -e PORT=8000 \
+  -e SUPABASE_URL="https://<project-ref>.supabase.co" \
+  -e SUPABASE_ANON_KEY="<supabase-anon-key>" \
+  -e SUPABASE_SERVICE_ROLE_KEY="<supabase-service-role-key>" \
+  -e ENCRYPTION_KEY="<fernet-encryption-key>" \
+  -e CORS_ALLOWED_ORIGINS="https://app.yourdomain.com" \
+  askyourdata-backend:latest
+```
+
+Container runtime properties:
+- Base image: `python:3.11.11-slim-bookworm`, running as unprivileged user `10001:10001` (`appuser`) with read-only application code/schemas.
+- Entrypoint: `exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers 1 --no-proxy-headers` (no `--reload`).
+- Liveness check: `GET http://localhost:8000/health` → HTTP `200` `{"status":"ok","version":"0.1.0-lean","request_id":"..."}`.
+
+### 3. Recommended infrastructure sizing, ingress, CORS, and proxy controls
+
+- **Initial container sizing:** Start with **1 vCPU and 2 GiB RAM** for the single-worker backend container (accommodating `DUCKDB_MEMORY_LIMIT_MB=256`, `MAX_CONCURRENT_HEAVY_OPS=2`, and transient pandas/`openpyxl` workbook memory within the 50 MiB XML cap), subject to load testing on representative workbooks.
+- **Single-worker requirement:** Keep `--workers 1` on a single replica for the initial deployment because `rate_limiter` and `heavy_op_limiter` live in Python process memory (counters are not shared across multiple processes/replicas and reset on restart).
+- **Ingress request-body limit:** Configure your reverse proxy / ingress body limit (e.g. `client_max_body_size`) to at least **6 MiB** so valid `5 MiB` file uploads plus multipart form framing (`5 MiB + 256 KiB = 5,505,024` bytes) reach the backend's pre-multipart ASGI guard cleanly while larger bodies are dropped at the edge.
+- **CORS security:** Only `GET`, `POST`, `DELETE`, and `OPTIONS` with headers `Authorization`, `Content-Type`, `Accept`, and `X-Request-ID` are permitted (`allow_credentials=False`, since auth uses `Authorization: Bearer <jwt>`). Response headers `X-Request-ID`, `X-Result-Truncated`, `X-Relationship-Detection`, and `Retry-After` are exposed to the browser.
+- **Trusted proxy boundary:** Keep `--no-proxy-headers` on Uvicorn so `TRUSTED_PROXY_CIDRS` is the sole proxy-header trust boundary. Leave `TRUSTED_PROXY_CIDRS` empty unless you have verified the exact egress proxy CIDRs of your selected hosting provider **and** confirmed that the provider overwrites or appends `X-Forwarded-For` cleanly (preventing client IP spoofing). Never use `0.0.0.0/0` or `::/0`.
+
+### 4. Production deployment & smoke-test checklist
+
+1. **Database & Storage:** Confirm all 6 SQL migrations in `db/` are applied in order (`schema-lean.sql` → `schema-phase2-delta.sql` → `schema-phase2-catalog-tables-source-sheet.sql` → `schema-phase2-relationships-workspace-fk.sql` → `schema-phase2-catalog-tables-file-workspace-fk.sql` → `schema-phase2-metadata-permissions-and-workspace-fks.sql`) and the private `files` Storage bucket (5 MiB cap, CSV/XLSX MIME allowlist, zero `PUBLIC`/`anon`/`authenticated` `storage.objects` policies) is verified.
+2. **Secrets & backup:** Confirm `ENCRYPTION_KEY` is backed up in your secret vault, `SUPABASE_SERVICE_ROLE_KEY` is absent from all frontend environments, and `CORS_ALLOWED_ORIGINS` matches the exact HTTPS frontend origin.
+3. **Health & surface lockdown:** Verify `GET /health` returns `200`, while `GET /docs`, `GET /redoc`, `GET /openapi.json`, and `GET /auth-test` return `404`.
+4. **CORS preflight:** Verify `OPTIONS /workspaces` from the allowed HTTPS frontend origin returns `200` with `Access-Control-Allow-Origin` matching that origin, and requests from an unlisted origin receive no `Access-Control-Allow-Origin` header.
+5. **End-to-end user flow:** Sign in on the frontend → save BYOK Groq key in Settings → create workspace → upload a `.csv` and multi-sheet `.xlsx` → execute a single-table and multi-table join query → verify unauthenticated access to `/workspace/<id>` redirects to `/login` and an unknown workspace UUID shows "Workspace unavailable".
 
 ## Security properties (verified, not just claimed)
 

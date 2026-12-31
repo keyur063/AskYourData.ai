@@ -28,6 +28,7 @@ jsonschema==4.23.0               # validates LLM planner output against schemas/
 python-dotenv==1.0.1              # loads .env in local dev
 httpx==0.28.1                      # async HTTP client (used by supabase-py and available for adapters)
 cryptography==44.0.0                # Fernet symmetric encryption for per-user stored Groq API keys
+PyYAML==6.0.3                      # explicit pin for prompt template loading (app/llm/planner.py)
 
 # --- Dev / testing (not needed in production image, but keep in this file
 #     for lean scope simplicity; split into requirements-dev.txt later if

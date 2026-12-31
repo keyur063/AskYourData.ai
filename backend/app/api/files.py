@@ -410,7 +410,10 @@ def _process_validated_upload(
         except Exception as exc:
             logger.error(
                 "relationship detection failed file=%s ws=%s err_type=%s",
-                file_id, ws_id, type(exc).__name__, exc_info=True,
+                file_id,
+                ws_id,
+                type(exc).__name__,
+                exc_info=not settings.is_production,
             )
             rel_header = "failed"
 

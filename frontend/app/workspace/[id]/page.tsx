@@ -3,11 +3,19 @@
 import { useEffect, useState, useCallback, use, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/app/lib/supabase-client";
-import { apiClient } from "@/app/lib/api-client";
+import { ApiError, apiClient } from "@/app/lib/api-client";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+interface WorkspaceSummary {
+  id: string;
+  name: string;
+}
 
 interface FileRecord {
   id: string;
@@ -46,6 +54,8 @@ interface QueryResult {
   sql: string;
   confidence: number;
   repaired?: boolean;
+  truncated?: boolean;
+  max_returned_rows?: number | null;
   fallback?: boolean;
   message?: string;
 }
@@ -71,6 +81,12 @@ export default function WorkspacePage({
   const { id: workspaceId } = use(params);
   const router = useRouter();
 
+  // Auth & workspace access state
+  const [authReady, setAuthReady] = useState(false);
+  const [workspaceName, setWorkspaceName] = useState<string>("Workspace");
+  const [workspaceNotFound, setWorkspaceNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   // Data state
   const [files, setFiles] = useState<FileRecord[]>([]);
   const [tables, setTables] = useState<CatalogTable[]>([]);
@@ -95,7 +111,27 @@ export default function WorkspacePage({
   // ---------------------------------------------------------------------------
 
   const loadData = useCallback(async () => {
+    setLoadError(null);
+    if (!UUID_RE.test(workspaceId)) {
+      setWorkspaceNotFound(true);
+      setLoading(false);
+      return;
+    }
+
     try {
+      const workspacesRes = await apiClient.get<WorkspaceSummary[]>("/workspaces");
+      const matched = workspacesRes.find(
+        (w) => w.id.toLowerCase() === workspaceId.toLowerCase()
+      );
+      if (!matched) {
+        setWorkspaceNotFound(true);
+        setLoading(false);
+        return;
+      }
+
+      setWorkspaceNotFound(false);
+      setWorkspaceName(matched.name);
+
       const [filesRes, tablesRes, keyRes] = await Promise.all([
         apiClient.get<FileRecord[]>(`/workspaces/${workspaceId}/files`),
         apiClient.get<CatalogTable[]>(`/workspaces/${workspaceId}/catalog/tables`),
@@ -107,27 +143,67 @@ export default function WorkspacePage({
       if (tablesRes.length > 0 && !selectedTableId) {
         setSelectedTableId(tablesRes[0].id);
       }
-    } catch {
-      // silently fail on initial load
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+        setWorkspaceNotFound(true);
+        return;
+      }
+      setLoadError(
+        err instanceof Error ? err.message : "Failed to load workspace data."
+      );
     } finally {
       setLoading(false);
     }
-  }, [workspaceId, selectedTableId]);
+  }, [workspaceId, selectedTableId, router]);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (!session) { router.replace("/login"); return; }
-      loadData();
+    let active = true;
+    supabase.auth
+      .getSession()
+      .then(({ data: { session } }) => {
+        if (!active) return;
+        if (!session) {
+          router.replace("/login");
+          return;
+        }
+        setAuthReady(true);
+        loadData();
+      })
+      .catch(() => {
+        if (active) router.replace("/login");
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || !session) {
+        router.replace("/login");
+      }
     });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, [router, loadData]);
 
   useEffect(() => {
-    if (!selectedTableId) return;
+    if (!authReady || workspaceNotFound || !selectedTableId) return;
     apiClient
       .get<CatalogTable>(`/workspaces/${workspaceId}/catalog/tables/${selectedTableId}`)
       .then(setSelectedTable)
-      .catch(() => setSelectedTable(null));
-  }, [workspaceId, selectedTableId]);
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login");
+          return;
+        }
+        setSelectedTable(null);
+      });
+  }, [authReady, workspaceNotFound, workspaceId, selectedTableId, router]);
 
   // Scroll chat to bottom on new messages
   useEffect(() => {
@@ -245,6 +321,15 @@ export default function WorkspacePage({
   // Render
   // ---------------------------------------------------------------------------
 
+  // Never render blank workspace shell before authentication is verified.
+  if (!authReady) {
+    return (
+      <div className="flex min-h-full flex-1 items-center justify-center">
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-full flex-col">
       {/* Header */}
@@ -260,7 +345,7 @@ export default function WorkspacePage({
             Back
           </button>
           <div className="h-4 w-px bg-border" />
-          <h1 className="text-sm font-semibold text-text-primary">Workspace</h1>
+          <h1 className="text-sm font-semibold text-text-primary">{workspaceName}</h1>
           <div className="ml-auto">
             <button
               onClick={() => router.push("/settings")}
@@ -273,52 +358,89 @@ export default function WorkspacePage({
       </header>
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-6 py-8">
-
-        {/* ── Upload area ── */}
-        <div
-          className={`mb-8 rounded-2xl border-2 border-dashed p-8 text-center transition-colors ${
-            dragOver ? "border-accent bg-accent-muted" : "border-border hover:border-accent/40"
-          }`}
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
-        >
-          <div className="mb-3 flex justify-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-accent-muted">
-              {uploading ? (
-                <div className="h-5 w-5 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-              ) : (
-                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                  <path d="M10 14V3m0 0L6 7m4-4l4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className="text-accent" />
-                  <path d="M3 14v1a2 2 0 002 2h10a2 2 0 002-2v-1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className="text-accent" />
-                </svg>
-              )}
-            </div>
-          </div>
-          <p className="text-sm font-medium text-text-primary">
-            {uploading ? "Uploading..." : "Drop a CSV or Excel file here or"}
-          </p>
-          {!uploading && (
-            <label className="mt-2 inline-block cursor-pointer rounded-lg bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent-hover">
-              Browse files
-              <input type="file" accept=".csv,.xlsx" onChange={handleFileInput} className="hidden" />
-            </label>
-          )}
-          <p className="mt-2 text-xs text-text-tertiary">CSV and Excel (.xlsx) files up to 5 MB</p>
-        </div>
-
-        {uploadError && (
-          <div className="mb-6 rounded-lg border border-error/30 bg-error/10 px-4 py-3 text-sm text-error">
-            {uploadError}
-          </div>
-        )}
-
         {loading ? (
           <div className="flex items-center justify-center py-20">
             <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
           </div>
+        ) : workspaceNotFound ? (
+          <div className="mx-auto max-w-md rounded-2xl border border-error/30 bg-surface p-8 text-center">
+            <h2 className="text-lg font-semibold text-text-primary">
+              Workspace unavailable
+            </h2>
+            <p className="mt-2 text-sm text-text-secondary">
+              This workspace does not exist or you do not have permission to access it.
+            </p>
+            <button
+              onClick={() => router.replace("/dashboard")}
+              className="mt-6 rounded-lg bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover"
+            >
+              Back to Dashboard
+            </button>
+          </div>
+        ) : loadError ? (
+          <div className="mx-auto max-w-md rounded-2xl border border-error/30 bg-surface p-8 text-center">
+            <h2 className="text-lg font-semibold text-text-primary">
+              Could not load workspace
+            </h2>
+            <p className="mt-2 text-sm text-error">{loadError}</p>
+            <div className="mt-6 flex justify-center gap-3">
+              <button
+                onClick={() => {
+                  setLoading(true);
+                  loadData();
+                }}
+                className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover"
+              >
+                Retry
+              </button>
+              <button
+                onClick={() => router.push("/dashboard")}
+                className="rounded-lg border border-border px-4 py-2 text-sm text-text-secondary hover:bg-surface-hover"
+              >
+                Dashboard
+              </button>
+            </div>
+          </div>
         ) : (
           <>
+            {/* ── Upload area ── */}
+            <div
+              className={`mb-8 rounded-2xl border-2 border-dashed p-8 text-center transition-colors ${
+                dragOver ? "border-accent bg-accent-muted" : "border-border hover:border-accent/40"
+              }`}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={handleDrop}
+            >
+              <div className="mb-3 flex justify-center">
+                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-accent-muted">
+                  {uploading ? (
+                    <div className="h-5 w-5 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+                  ) : (
+                    <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                      <path d="M10 14V3m0 0L6 7m4-4l4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className="text-accent" />
+                      <path d="M3 14v1a2 2 0 002 2h10a2 2 0 002-2v-1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className="text-accent" />
+                    </svg>
+                  )}
+                </div>
+              </div>
+              <p className="text-sm font-medium text-text-primary">
+                {uploading ? "Uploading..." : "Drop a CSV or Excel file here or"}
+              </p>
+              {!uploading && (
+                <label className="mt-2 inline-block cursor-pointer rounded-lg bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent-hover">
+                  Browse files
+                  <input type="file" accept=".csv,.xlsx" onChange={handleFileInput} className="hidden" />
+                </label>
+              )}
+              <p className="mt-2 text-xs text-text-tertiary">CSV and Excel (.xlsx) files up to 5 MB</p>
+            </div>
+
+            {uploadError && (
+              <div className="mb-6 rounded-lg border border-error/30 bg-error/10 px-4 py-3 text-sm text-error">
+                {uploadError}
+              </div>
+            )}
             {/* ── Files + tables list ── */}
             {files.length > 0 && (
               <div className="mb-8">
@@ -600,6 +722,11 @@ function ChatCard({
               {msg.result.repaired && (
                 <span className="rounded-full bg-warning/15 px-2.5 py-0.5 text-xs font-medium text-warning">
                   ⚡ Auto-repaired
+                </span>
+              )}
+              {msg.result.truncated && (
+                <span className="rounded-full bg-warning/15 px-2.5 py-0.5 text-xs font-medium text-warning">
+                  Truncated to {(msg.result.max_returned_rows ?? msg.result.rows.length).toLocaleString()} rows
                 </span>
               )}
               <span className="text-xs text-text-tertiary">

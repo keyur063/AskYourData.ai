@@ -28,8 +28,8 @@ logger = get_logger(__name__)
 def _get_fernet():
     """Return a Fernet instance using ENCRYPTION_KEY from settings.
 
-    Raises RuntimeError if ENCRYPTION_KEY is not set — this makes
-    misconfiguration fail loudly at call time, not silently.
+    Raises RuntimeError with a sanitized message (never exposing key bytes) if
+    ENCRYPTION_KEY is missing or malformed.
     """
     from cryptography.fernet import Fernet
 
@@ -38,7 +38,12 @@ def _get_fernet():
             "ENCRYPTION_KEY is not set. Generate one with: "
             "python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
         )
-    return Fernet(settings.encryption_key.encode())
+    try:
+        return Fernet(settings.encryption_key.strip().encode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            "ENCRYPTION_KEY is invalid; expected a valid 32-byte URL-safe base64 Fernet key."
+        ) from exc
 
 
 def encrypt_key(plaintext_key: str) -> bytes:
@@ -141,7 +146,17 @@ def fetch_key_for_llm(user_id: str) -> tuple[str, str | None]:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Stored API key is corrupted — please re-enter it in Settings.",
         ) from exc
-    plaintext = decrypt_key(encrypted_bytes)
+    try:
+        plaintext = decrypt_key(encrypted_bytes)
+    except Exception as exc:
+        logger.error(
+            "Stored key decryption failed for user_id=%s err_type=%s",
+            user_id, type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Stored API key could not be decrypted — please re-enter it in Settings.",
+        ) from exc
     model = resp.data.get("groq_model")
 
     return plaintext, model

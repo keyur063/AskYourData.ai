@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { supabase } from "@/app/lib/supabase-client";
 import { useRouter } from "next/navigation";
 
@@ -11,28 +11,51 @@ export default function LoginPage() {
   const [isSignUp, setIsSignUp] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session) {
+        router.replace("/dashboard");
+      }
+    });
+  }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true);
     setError(null);
+    setInfoMessage(null);
 
     try {
       if (isSignUp) {
-        const { error: signUpError } = await supabase.auth.signUp({
+        const { data, error: signUpError } = await supabase.auth.signUp({
           email,
           password,
         });
         if (signUpError) throw signUpError;
-        // For confirmed users, redirect immediately
-        router.push("/dashboard");
+        // Only redirect when Supabase issued an active session (auto-confirmed).
+        // Unconfirmed signup users must confirm via email before entering authenticated pages.
+        if (data.session) {
+          router.replace("/dashboard");
+        } else {
+          setIsSignUp(false);
+          setPassword("");
+          setInfoMessage(
+            "Account created. Please check your email to confirm your account before signing in."
+          );
+        }
       } else {
-        const { error: signInError } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        });
+        const { data, error: signInError } =
+          await supabase.auth.signInWithPassword({
+            email,
+            password,
+          });
         if (signInError) throw signInError;
-        router.push("/dashboard");
+        if (!data.session) {
+          throw new Error("Please confirm your email address before signing in.");
+        }
+        router.replace("/dashboard");
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Authentication failed");
@@ -104,6 +127,12 @@ export default function LoginPage() {
               />
             </div>
 
+            {infoMessage && (
+              <div className="rounded-lg border border-success/30 bg-success/10 px-3 py-2 text-xs text-success">
+                {infoMessage}
+              </div>
+            )}
+
             {error && (
               <div className="rounded-lg border border-error/30 bg-error/10 px-3 py-2 text-xs text-error">
                 {error}
@@ -129,6 +158,7 @@ export default function LoginPage() {
               onClick={() => {
                 setIsSignUp(!isSignUp);
                 setError(null);
+                setInfoMessage(null);
               }}
               className="text-xs text-text-secondary hover:text-accent"
             >

@@ -22,7 +22,22 @@ from app.core.config import settings
 # Schema loading (once, at import time)
 # ---------------------------------------------------------------------------
 
-_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "schemas" / "query-ir.schema.json"
+def _resolve_ir_schema_path() -> Path:
+    """Locate `schemas/query-ir.schema.json` across local dev and container layouts."""
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parents[3] / "schemas" / "query-ir.schema.json",  # repo root & /app/backend layout
+        here.parents[2] / "schemas" / "query-ir.schema.json",  # fallback /app layout
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        "Required runtime schema 'schemas/query-ir.schema.json' could not be found."
+    )
+
+
+_SCHEMA_PATH = _resolve_ir_schema_path()
 
 with open(_SCHEMA_PATH, "r", encoding="utf-8") as _f:
     _IR_SCHEMA: dict[str, Any] = json.load(_f)
