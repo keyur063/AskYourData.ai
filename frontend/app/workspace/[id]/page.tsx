@@ -49,15 +49,39 @@ interface KeyStatus {
 }
 
 interface QueryResult {
+  request_id?: string | null;
   columns: string[];
   rows: unknown[][];
   sql: string;
-  confidence: number;
+  confidence: number | null;
   repaired?: boolean;
   truncated?: boolean;
   max_returned_rows?: number | null;
+  result_row_count?: number | null;
+  history_truncated?: boolean;
+  history_saved?: boolean;
   fallback?: boolean;
   message?: string;
+}
+
+interface QueryHistoryItem {
+  request_id: string;
+  question: string;
+  sql: string;
+  columns: string[];
+  rows: unknown[][];
+  confidence: number | null;
+  repaired: boolean;
+  truncated: boolean;
+  max_returned_rows: number | null;
+  result_row_count: number | null;
+  history_truncated: boolean;
+  created_at: string;
+}
+
+interface QueryHistoryListResponse {
+  items: QueryHistoryItem[];
+  has_more: boolean;
 }
 
 interface ChatMessage {
@@ -67,10 +91,42 @@ interface ChatMessage {
   error: string | null;
   loading: boolean;
   showSql: boolean;
+  fromHistory?: boolean;
+}
+
+function createPendingMessageId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `pending-${crypto.randomUUID()}`;
+  }
+  return `pending-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function mapHistoryItemToMessage(item: QueryHistoryItem): ChatMessage {
+  return {
+    id: item.request_id,
+    question: item.question,
+    result: {
+      request_id: item.request_id,
+      columns: item.columns,
+      rows: item.rows,
+      sql: item.sql,
+      confidence: item.confidence,
+      repaired: item.repaired,
+      truncated: item.truncated,
+      max_returned_rows: item.max_returned_rows,
+      result_row_count: item.result_row_count,
+      history_truncated: item.history_truncated,
+      history_saved: true,
+    },
+    error: null,
+    loading: false,
+    showSql: false,
+    fromHistory: true,
+  };
 }
 
 // ---------------------------------------------------------------------------
-// Component
+// Auth wrapper — isolates workspace & user state via keyed remount
 // ---------------------------------------------------------------------------
 
 export default function WorkspacePage({
@@ -81,10 +137,96 @@ export default function WorkspacePage({
   const { id: workspaceId } = use(params);
   const router = useRouter();
 
-  // Auth & workspace access state
-  const [authReady, setAuthReady] = useState(false);
+  const [activeUserId, setActiveUserId] = useState<string | null>(null);
+  const activeUserIdRef = useRef<string | null>(null);
+
+  const handleUnauthorized = useCallback(() => {
+    activeUserIdRef.current = null;
+    setActiveUserId(null);
+    router.replace("/login");
+  }, [router]);
+
+  useEffect(() => {
+    let active = true;
+    supabase.auth
+      .getSession()
+      .then(({ data: { session } }) => {
+        if (!active) return;
+        const uid = session?.user?.id ?? null;
+        if (!session || !uid) {
+          activeUserIdRef.current = null;
+          setActiveUserId(null);
+          router.replace("/login");
+          return;
+        }
+        activeUserIdRef.current = uid;
+        setActiveUserId(uid);
+      })
+      .catch(() => {
+        if (!active) return;
+        activeUserIdRef.current = null;
+        setActiveUserId(null);
+        router.replace("/login");
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      const nextUid = session?.user?.id ?? null;
+      if (event === "SIGNED_OUT" || !session || !nextUid) {
+        activeUserIdRef.current = null;
+        setActiveUserId(null);
+        router.replace("/login");
+        return;
+      }
+      if (activeUserIdRef.current !== nextUid) {
+        activeUserIdRef.current = nextUid;
+        setActiveUserId(nextUid);
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [router]);
+
+  // Never render blank workspace shell before authentication is verified.
+  if (!activeUserId) {
+    return (
+      <div className="flex min-h-full flex-1 items-center justify-center">
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+      </div>
+    );
+  }
+
+  return (
+    <WorkspaceContent
+      key={`${activeUserId}:${workspaceId}`}
+      workspaceId={workspaceId}
+      onUnauthorized={handleUnauthorized}
+    />
+  );
+}
+
+// ---------------------------------------------------------------------------
+// WorkspaceContent — freshly mounted per (userId, workspaceId)
+// ---------------------------------------------------------------------------
+
+function WorkspaceContent({
+  workspaceId,
+  onUnauthorized,
+}: {
+  workspaceId: string;
+  onUnauthorized: () => void;
+}) {
+  const router = useRouter();
+  const isValidWorkspaceUuid = UUID_RE.test(workspaceId);
+
+  // Workspace access state
   const [workspaceName, setWorkspaceName] = useState<string>("Workspace");
-  const [workspaceNotFound, setWorkspaceNotFound] = useState(false);
+  const [workspaceNotFound, setWorkspaceNotFound] = useState(!isValidWorkspaceUuid);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Data state
@@ -97,29 +239,84 @@ export default function WorkspacePage({
   // UI state
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(isValidWorkspaceUuid);
   const [dragOver, setDragOver] = useState(false);
 
-  // Chat state
+  // Chat & history state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [question, setQuestion] = useState("");
   const [querying, setQuerying] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
+  // Guards against stale async responses after unmount or manual retry
+  const mountedRef = useRef<boolean>(true);
+  const loadSeqRef = useRef<number>(0);
+  const historySeqRef = useRef<number>(0);
+  const shouldScrollToBottomRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   // ---------------------------------------------------------------------------
-  // Data loading
+  // Data loading (decoupled from table selection & file uploads)
   // ---------------------------------------------------------------------------
 
-  const loadData = useCallback(async () => {
-    setLoadError(null);
-    if (!UUID_RE.test(workspaceId)) {
-      setWorkspaceNotFound(true);
-      setLoading(false);
-      return;
+  const fetchHistory = useCallback(async () => {
+    const seq = ++historySeqRef.current;
+
+    try {
+      const res = await apiClient.get<QueryHistoryListResponse>(
+        `/workspaces/${workspaceId}/query-history`
+      );
+      if (!mountedRef.current || historySeqRef.current !== seq) {
+        return;
+      }
+      const restored = (res.items ?? []).map(mapHistoryItemToMessage);
+      setHasMoreHistory(Boolean(res.has_more));
+      setHistoryError(null);
+      setMessages((prev) => {
+        const restoredIds = new Set(restored.map((m) => m.id));
+        const liveExtras = prev.filter(
+          (m) => !m.fromHistory && !restoredIds.has(m.id)
+        );
+        return [...restored, ...liveExtras];
+      });
+    } catch (err) {
+      if (!mountedRef.current || historySeqRef.current !== seq) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setHistoryError(
+        err instanceof Error
+          ? err.message
+          : "Could not load saved query history."
+      );
+    } finally {
+      if (mountedRef.current && historySeqRef.current === seq) {
+        setHistoryLoading(false);
+      }
     }
+  }, [workspaceId, onUnauthorized]);
+
+  const fetchWorkspaceData = useCallback(async () => {
+    if (!isValidWorkspaceUuid) return;
+    const seq = ++loadSeqRef.current;
 
     try {
       const workspacesRes = await apiClient.get<WorkspaceSummary[]>("/workspaces");
+      if (!mountedRef.current || loadSeqRef.current !== seq) {
+        return;
+      }
       const matched = workspacesRes.find(
         (w) => w.id.toLowerCase() === workspaceId.toLowerCase()
       );
@@ -131,21 +328,34 @@ export default function WorkspacePage({
 
       setWorkspaceNotFound(false);
       setWorkspaceName(matched.name);
+      setHistoryLoading(true);
+      setHistoryError(null);
+
+      // Hydrate saved query history concurrently without blocking workspace metadata
+      void fetchHistory();
 
       const [filesRes, tablesRes, keyRes] = await Promise.all([
         apiClient.get<FileRecord[]>(`/workspaces/${workspaceId}/files`),
         apiClient.get<CatalogTable[]>(`/workspaces/${workspaceId}/catalog/tables`),
         apiClient.get<KeyStatus>("/me/groq-key"),
       ]);
+      if (!mountedRef.current || loadSeqRef.current !== seq) {
+        return;
+      }
       setFiles(filesRes);
       setTables(tablesRes);
       setKeyStatus(keyRes);
-      if (tablesRes.length > 0 && !selectedTableId) {
-        setSelectedTableId(tablesRes[0].id);
-      }
+      setSelectedTableId((prev) =>
+        prev && tablesRes.some((t) => t.id === prev)
+          ? prev
+          : (tablesRes[0]?.id ?? null)
+      );
     } catch (err) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) {
-        router.replace("/login");
+        onUnauthorized();
         return;
       }
       if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
@@ -156,57 +366,79 @@ export default function WorkspacePage({
         err instanceof Error ? err.message : "Failed to load workspace data."
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
-  }, [workspaceId, selectedTableId, router]);
+  }, [workspaceId, isValidWorkspaceUuid, fetchHistory, onUnauthorized]);
 
+  const refreshFilesAndTables = useCallback(async () => {
+    const [filesRes, tablesRes] = await Promise.all([
+      apiClient.get<FileRecord[]>(`/workspaces/${workspaceId}/files`),
+      apiClient.get<CatalogTable[]>(`/workspaces/${workspaceId}/catalog/tables`),
+    ]);
+    if (!mountedRef.current) {
+      return;
+    }
+    setFiles(filesRes);
+    setTables(tablesRes);
+    setSelectedTableId((prev) =>
+      prev && tablesRes.some((t) => t.id === prev)
+        ? prev
+        : (tablesRes[0]?.id ?? null)
+    );
+  }, [workspaceId]);
+
+  // Initial workspace & history load on mount
   useEffect(() => {
-    let active = true;
-    supabase.auth
-      .getSession()
-      .then(({ data: { session } }) => {
-        if (!active) return;
-        if (!session) {
-          router.replace("/login");
-          return;
-        }
-        setAuthReady(true);
-        loadData();
-      })
-      .catch(() => {
-        if (active) router.replace("/login");
-      });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "SIGNED_OUT" || !session) {
-        router.replace("/login");
+    if (!isValidWorkspaceUuid) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void fetchWorkspaceData();
       }
     });
-
     return () => {
-      active = false;
-      subscription.unsubscribe();
+      cancelled = true;
+      loadSeqRef.current += 1;
+      historySeqRef.current += 1;
     };
-  }, [router, loadData]);
+  }, [isValidWorkspaceUuid, fetchWorkspaceData]);
 
+  // Table schema preview fetch (strictly decoupled from history)
   useEffect(() => {
-    if (!authReady || workspaceNotFound || !selectedTableId) return;
+    if (workspaceNotFound || !selectedTableId) {
+      return;
+    }
+    let cancelled = false;
     apiClient
       .get<CatalogTable>(`/workspaces/${workspaceId}/catalog/tables/${selectedTableId}`)
-      .then(setSelectedTable)
+      .then((detail) => {
+        if (cancelled || !mountedRef.current) {
+          return;
+        }
+        setSelectedTable(detail);
+      })
       .catch((err) => {
+        if (cancelled || !mountedRef.current) {
+          return;
+        }
         if (err instanceof ApiError && err.status === 401) {
-          router.replace("/login");
+          onUnauthorized();
           return;
         }
         setSelectedTable(null);
       });
-  }, [authReady, workspaceNotFound, workspaceId, selectedTableId, router]);
 
-  // Scroll chat to bottom on new messages
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceNotFound, workspaceId, selectedTableId, onUnauthorized]);
+
+  // Auto-scroll only when the user submits a new question (not on initial history hydration)
   useEffect(() => {
+    if (!shouldScrollToBottomRef.current) return;
+    shouldScrollToBottomRef.current = false;
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
@@ -219,11 +451,15 @@ export default function WorkspacePage({
     setUploadError(null);
     try {
       await apiClient.uploadFile<FileRecord>(`/workspaces/${workspaceId}/files`, file);
-      await loadData();
+      if (!mountedRef.current) return;
+      await refreshFilesAndTables();
     } catch (err) {
+      if (!mountedRef.current) return;
       setUploadError(err instanceof Error ? err.message : "Upload failed");
     } finally {
-      setUploading(false);
+      if (mountedRef.current) {
+        setUploading(false);
+      }
     }
   }
 
@@ -249,16 +485,18 @@ export default function WorkspacePage({
     const q = question.trim();
     if (!q || !selectedTableId || querying) return;
 
-    const msgId = Date.now().toString();
+    const pendingId = createPendingMessageId();
     const newMsg: ChatMessage = {
-      id: msgId,
+      id: pendingId,
       question: q,
       result: null,
       error: null,
       loading: true,
       showSql: false,
+      fromHistory: false,
     };
 
+    shouldScrollToBottomRef.current = true;
     setMessages((prev) => [...prev, newMsg]);
     setQuestion("");
     setQuerying(true);
@@ -268,20 +506,49 @@ export default function WorkspacePage({
         `/workspaces/${workspaceId}/query`,
         { question: q, table_id: selectedTableId }
       );
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId ? { ...m, loading: false, result: data } : m
-        )
-      );
+      if (!mountedRef.current) return;
+      const canonicalId = data.request_id || pendingId;
+      shouldScrollToBottomRef.current = true;
+      setMessages((prev) => {
+        const alreadyPresent =
+          canonicalId !== pendingId && prev.some((m) => m.id === canonicalId);
+        if (alreadyPresent) {
+          return prev
+            .filter((m) => m.id !== pendingId)
+            .map((m) =>
+              m.id === canonicalId
+                ? { ...m, loading: false, result: data, fromHistory: false }
+                : m
+            );
+        }
+        return prev.map((m) =>
+          m.id === pendingId
+            ? {
+                ...m,
+                id: canonicalId,
+                loading: false,
+                result: data,
+                fromHistory: false,
+              }
+            : m
+        );
+      });
     } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
       const errMsg = err instanceof Error ? err.message : "Query failed";
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === msgId ? { ...m, loading: false, error: errMsg } : m
+          m.id === pendingId ? { ...m, loading: false, error: errMsg } : m
         )
       );
     } finally {
-      setQuerying(false);
+      if (mountedRef.current) {
+        setQuerying(false);
+      }
     }
   }
 
@@ -320,15 +587,6 @@ export default function WorkspacePage({
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
-
-  // Never render blank workspace shell before authentication is verified.
-  if (!authReady) {
-    return (
-      <div className="flex min-h-full flex-1 items-center justify-center">
-        <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-      </div>
-    );
-  }
 
   return (
     <div className="flex min-h-full flex-col">
@@ -386,8 +644,9 @@ export default function WorkspacePage({
             <div className="mt-6 flex justify-center gap-3">
               <button
                 onClick={() => {
+                  setLoadError(null);
                   setLoading(true);
-                  loadData();
+                  void fetchWorkspaceData();
                 }}
                 className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover"
               >
@@ -596,15 +855,70 @@ export default function WorkspacePage({
               </div>
             )}
 
-            {/* ── Chat interface ── */}
-            {tables.length > 0 && (
+            {/* ── Chat & saved history interface ── */}
+            {(tables.length > 0 || messages.length > 0 || historyLoading || historyError) && (
               <div>
                 <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-text-tertiary">
-                  Ask a Question
+                  {tables.length > 0 ? "Ask a Question" : "Query History"}
                 </h2>
 
-                {/* No API key gate */}
-                {keyStatus && !keyStatus.configured ? (
+                {/* Non-blocking history retrieval error */}
+                {historyError && (
+                  <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-warning/30 bg-warning/5 px-4 py-3 text-xs text-warning">
+                    <span>
+                      Could not load saved query history ({historyError}). You can still ask new questions.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistoryLoading(true);
+                        setHistoryError(null);
+                        void fetchHistory();
+                      }}
+                      className="shrink-0 rounded-lg border border-warning/40 px-2.5 py-1 text-xs font-medium text-warning hover:bg-warning/10"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {/* History loading indicator (non-blocking) */}
+                {historyLoading && messages.length === 0 && (
+                  <div className="mb-4 flex items-center gap-2 text-xs text-text-tertiary">
+                    <div className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+                    Loading saved query history…
+                  </div>
+                )}
+
+                {/* Notice when older saved history is not displayed */}
+                {hasMoreHistory && (
+                  <div className="mb-4 rounded-xl border border-border bg-surface/60 px-4 py-2.5 text-xs text-text-secondary">
+                    Showing your most recent saved queries. Older history is not displayed.
+                  </div>
+                )}
+
+                {/* Message thread — visible even without a Groq key or remaining tables */}
+                {messages.length > 0 && (
+                  <div className="mb-4 space-y-4">
+                    {messages.map((msg) => (
+                      <ChatCard
+                        key={msg.id}
+                        msg={msg}
+                        onToggleSql={() => toggleSql(msg.id)}
+                      />
+                    ))}
+                    <div ref={chatEndRef} />
+                  </div>
+                )}
+
+                {/* New-query submission (gated by remaining tables & configured Groq key) */}
+                {tables.length === 0 ? (
+                  messages.length > 0 && (
+                    <p className="text-xs text-text-tertiary">
+                      Upload a CSV or Excel file above to ask new questions.
+                    </p>
+                  )
+                ) : keyStatus && !keyStatus.configured ? (
                   <div className="rounded-xl border border-warning/30 bg-warning/5 px-6 py-5">
                     <p className="text-sm font-medium text-warning">No Groq API key configured</p>
                     <p className="mt-1 text-xs text-text-secondary">
@@ -619,20 +933,6 @@ export default function WorkspacePage({
                   </div>
                 ) : (
                   <>
-                    {/* Message thread */}
-                    {messages.length > 0 && (
-                      <div className="mb-4 space-y-4">
-                        {messages.map((msg) => (
-                          <ChatCard
-                            key={msg.id}
-                            msg={msg}
-                            onToggleSql={() => toggleSql(msg.id)}
-                          />
-                        ))}
-                        <div ref={chatEndRef} />
-                      </div>
-                    )}
-
                     {/* Input form */}
                     <form
                       id="query-form"
@@ -670,7 +970,7 @@ export default function WorkspacePage({
                       </button>
                     </form>
                     <p className="mt-2 text-xs text-text-tertiary">
-                      Tip: be specific about column names for better results — e.g. "SUM of price by category"
+                      Tip: be specific about column names for better results — e.g. &quot;SUM of price by category&quot;
                     </p>
                   </>
                 )}
@@ -716,81 +1016,124 @@ function ChatCard({
         ) : msg.result?.fallback ? (
           <p className="text-sm text-warning">{msg.result.message}</p>
         ) : msg.result ? (
-          <>
-            {/* Meta row */}
-            <div className="mb-3 flex items-center gap-3">
-              {msg.result.repaired && (
-                <span className="rounded-full bg-warning/15 px-2.5 py-0.5 text-xs font-medium text-warning">
-                  ⚡ Auto-repaired
-                </span>
-              )}
-              {msg.result.truncated && (
-                <span className="rounded-full bg-warning/15 px-2.5 py-0.5 text-xs font-medium text-warning">
-                  Truncated to {(msg.result.max_returned_rows ?? msg.result.rows.length).toLocaleString()} rows
-                </span>
-              )}
-              <span className="text-xs text-text-tertiary">
-                {msg.result.rows.length.toLocaleString()} row{msg.result.rows.length !== 1 ? "s" : ""}
-                {" · "}confidence {Math.round(msg.result.confidence * 100)}%
-              </span>
-              <button
-                onClick={onToggleSql}
-                className="ml-auto rounded-lg border border-border px-2.5 py-1 text-xs text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-              >
-                {msg.showSql ? "Hide SQL" : "View SQL"}
-              </button>
-            </div>
+          (() => {
+            const totalReturnedRows =
+              msg.result.result_row_count ?? msg.result.rows.length;
+            const isSavedPreviewTruncated =
+              Boolean(msg.result.history_truncated) ||
+              totalReturnedRows > msg.result.rows.length;
+            const historyNotSaved =
+              !msg.fromHistory && msg.result.history_saved === false;
 
-            {/* SQL panel */}
-            {msg.showSql && (
-              <pre className="mb-3 overflow-x-auto rounded-lg bg-background p-3 font-mono text-xs text-text-secondary">
-                {msg.result.sql}
-              </pre>
-            )}
+            return (
+              <>
+                {/* Meta row */}
+                <div className="mb-3 flex flex-wrap items-center gap-2.5">
+                  {msg.result.repaired && (
+                    <span className="rounded-full bg-warning/15 px-2.5 py-0.5 text-xs font-medium text-warning">
+                      ⚡ Auto-repaired
+                    </span>
+                  )}
+                  {msg.result.truncated && (
+                    <span className="rounded-full bg-warning/15 px-2.5 py-0.5 text-xs font-medium text-warning">
+                      Execution limit: truncated to{" "}
+                      {(msg.result.max_returned_rows ?? totalReturnedRows).toLocaleString()} rows
+                    </span>
+                  )}
+                  {isSavedPreviewTruncated && (
+                    <span className="rounded-full bg-accent-muted px-2.5 py-0.5 text-xs font-medium text-accent">
+                      Saved preview: {msg.result.rows.length.toLocaleString()} of{" "}
+                      {totalReturnedRows.toLocaleString()} rows
+                    </span>
+                  )}
+                  {historyNotSaved && (
+                    <span className="rounded-full bg-warning/15 px-2.5 py-0.5 text-xs font-medium text-warning">
+                      Not saved to history
+                    </span>
+                  )}
+                  <span className="text-xs text-text-tertiary">
+                    {totalReturnedRows.toLocaleString()} row{totalReturnedRows !== 1 ? "s" : ""}
+                    {typeof msg.result.confidence === "number" && (
+                      <>
+                        {" · "}confidence {Math.round(msg.result.confidence * 100)}%
+                      </>
+                    )}
+                  </span>
+                  <button
+                    onClick={onToggleSql}
+                    className="ml-auto rounded-lg border border-border px-2.5 py-1 text-xs text-text-secondary hover:bg-surface-hover hover:text-text-primary"
+                  >
+                    {msg.showSql ? "Hide SQL" : "View SQL"}
+                  </button>
+                </div>
 
-            {/* Result table */}
-            {msg.result.rows.length === 0 ? (
-              <p className="text-sm text-text-tertiary">No results returned.</p>
-            ) : (
-              <div className="overflow-x-auto rounded-lg border border-border">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-border bg-background">
-                      {msg.result.columns.map((col) => (
-                        <th
-                          key={col}
-                          className="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-text-tertiary whitespace-nowrap"
-                        >
-                          {col}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {msg.result.rows.slice(0, 200).map((row, i) => (
-                      <tr key={i} className={i % 2 === 0 ? "bg-surface/20" : "bg-surface/40"}>
-                        {(row as unknown[]).map((cell, j) => (
-                          <td
-                            key={j}
-                            className="max-w-[240px] truncate px-3 py-2 font-mono text-xs text-text-primary"
-                          >
-                            {cell == null ? (
-                              <span className="text-text-tertiary">null</span>
-                            ) : String(cell)}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {msg.result.rows.length > 200 && (
-                  <p className="border-t border-border px-3 py-2 text-xs text-text-tertiary">
-                    Showing first 200 of {msg.result.rows.length.toLocaleString()} rows
-                  </p>
+                {/* SQL panel */}
+                {msg.showSql && (
+                  <pre className="mb-3 overflow-x-auto rounded-lg bg-background p-3 font-mono text-xs text-text-secondary">
+                    {msg.result.sql}
+                  </pre>
                 )}
-              </div>
-            )}
-          </>
+
+                {/* Result table */}
+                {msg.result.rows.length === 0 ? (
+                  isSavedPreviewTruncated ? (
+                    <p className="text-sm text-text-secondary">
+                      Result rows were omitted from saved history due to size limits (
+                      {totalReturnedRows.toLocaleString()} row
+                      {totalReturnedRows !== 1 ? "s" : ""} returned).
+                    </p>
+                  ) : (
+                    <p className="text-sm text-text-tertiary">No results returned.</p>
+                  )
+                ) : (
+                  <div className="overflow-x-auto rounded-lg border border-border">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-border bg-background">
+                          {msg.result.columns.map((col, idx) => (
+                            <th
+                              key={`${col}-${idx}`}
+                              className="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-text-tertiary whitespace-nowrap"
+                            >
+                              {col}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {msg.result.rows.slice(0, 200).map((row, i) => (
+                          <tr key={i} className={i % 2 === 0 ? "bg-surface/20" : "bg-surface/40"}>
+                            {(row as unknown[]).map((cell, j) => (
+                              <td
+                                key={j}
+                                className="max-w-[240px] truncate px-3 py-2 font-mono text-xs text-text-primary"
+                              >
+                                {cell == null ? (
+                                  <span className="text-text-tertiary">null</span>
+                                ) : String(cell)}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {isSavedPreviewTruncated ? (
+                      <p className="border-t border-border px-3 py-2 text-xs text-text-tertiary">
+                        Saved preview showing first {msg.result.rows.length.toLocaleString()} of{" "}
+                        {totalReturnedRows.toLocaleString()} returned rows
+                      </p>
+                    ) : (
+                      msg.result.rows.length > 200 && (
+                        <p className="border-t border-border px-3 py-2 text-xs text-text-tertiary">
+                          Showing first 200 of {msg.result.rows.length.toLocaleString()} rows
+                        </p>
+                      )
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()
         ) : null}
       </div>
     </div>

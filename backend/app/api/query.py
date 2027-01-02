@@ -21,9 +21,10 @@ Orchestrates the full pipeline:
 from __future__ import annotations
 
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 import re
@@ -69,6 +70,12 @@ from app.llm.confidence import check_confidence
 from app.llm.planner import plan_query
 from app.llm.provider_interface import LLMProviderError, LLMValidationError
 from app.llm.repair import attempt_repair, QueryRepairFailed
+from app.query_pipeline.history import (
+    QueryHistoryListResponse,
+    WorkspaceNotFoundError,
+    list_query_history,
+    save_query_history,
+)
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -84,6 +91,7 @@ class QueryRequest(BaseModel):
 
 
 class QueryResponse(BaseModel):
+    request_id: UUID | None = None
     columns: list[str]
     rows: list[list[Any]]
     sql: str
@@ -92,6 +100,7 @@ class QueryResponse(BaseModel):
     repaired: bool = False
     truncated: bool = False
     max_returned_rows: int | None = None
+    history_saved: bool = False
 
 
 class FallbackResponse(BaseModel):
@@ -670,6 +679,7 @@ def _execute_query_pipeline_sync(
 async def query_workspace(
     workspace_id: UUID,
     body: QueryRequest,
+    request: Request,
     response: Response,
     current_user: Annotated[CurrentUser, Depends(require_user)],
 ):
@@ -678,7 +688,8 @@ async def query_workspace(
     Full pipeline: rate-limit → write-intent check → bounded heavy-op execution
     (primary & workspace catalog auth → planner → confidence check → IR validation →
     join/workspace safety → SQL compilation & SQL safety → authorized Storage fetch →
-    hardened DuckDB execution → optional bounded repair).
+    hardened DuckDB execution → optional bounded repair) → best-effort query
+    history persistence (outside the heavy-op slot, successful queries only).
     """
     enforce_user_limit(
         "query",
@@ -713,7 +724,87 @@ async def query_workspace(
             headers={"Retry-After": "5"},
         ) from exc
 
-    if isinstance(outcome, QueryResponse) and outcome.truncated:
-        response.headers["X-Result-Truncated"] = "true"
+    if isinstance(outcome, QueryResponse):
+        req_id_str = (
+            parse_canonical_uuid(getattr(request.state, "request_id", None))
+            or str(uuid4())
+        )
+        saved = await run_in_threadpool(
+            save_query_history,
+            request_id=req_id_str,
+            workspace_id=ws_id,
+            user_id=current_user.user_id,
+            question=body.question,
+            sql=outcome.sql,
+            columns=outcome.columns,
+            rows=outcome.rows,
+            confidence=outcome.confidence,
+            ir=outcome.ir,
+            repaired=outcome.repaired,
+            truncated=outcome.truncated,
+            max_returned_rows=outcome.max_returned_rows,
+        )
+        outcome.request_id = UUID(req_id_str)
+        outcome.history_saved = saved
+        if outcome.truncated:
+            response.headers["X-Result-Truncated"] = "true"
     return outcome
+
+
+@router.get(
+    "/workspaces/{workspace_id}/query-history",
+    response_model=QueryHistoryListResponse,
+)
+async def get_workspace_query_history(
+    workspace_id: UUID,
+    current_user: Annotated[CurrentUser, Depends(require_user)],
+    limit: int | None = Query(default=None),
+):
+    """Retrieve persisted successful query history for the authenticated user
+    in the specified workspace (RLS-enforced, bounded, chronological order).
+    """
+    enforce_user_limit(
+        "history_read",
+        current_user.user_id,
+        settings.rate_limit_history_reads_per_minute,
+    )
+
+    effective_limit = (
+        settings.history_default_limit if limit is None else limit
+    )
+    if effective_limit < 1 or effective_limit > settings.history_max_limit:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"limit must be between 1 and {settings.history_max_limit}."
+            ),
+        )
+
+    ws_id = str(workspace_id)
+    try:
+        return await run_in_threadpool(
+            list_query_history,
+            workspace_id=ws_id,
+            user_id=current_user.user_id,
+            jwt=current_user.jwt,
+            limit=effective_limit,
+        )
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Workspace not found or you are not a member.",
+        ) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Query history lookup failed ws=%s user=%s err_type=%s",
+            ws_id,
+            current_user.user_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not load query history. Please try again.",
+        ) from exc
 

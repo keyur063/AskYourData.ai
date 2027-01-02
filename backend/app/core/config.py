@@ -127,6 +127,17 @@ class Settings(BaseSettings):
     max_returned_rows: int = Field(default=1_000, ge=1, le=100_000)
     max_query_joins: int = Field(default=3, ge=0, le=10)
 
+    # Persistent query history storage & retrieval bounds (Step 17.5.10.2)
+    history_default_limit: int = Field(default=20, ge=1, le=200)
+    history_max_limit: int = Field(default=50, ge=1, le=200)
+    history_max_stored_rows: int = Field(default=200, ge=1, le=10_000)
+    history_max_stored_result_bytes: int = Field(
+        default=131_072, ge=1024, le=10_485_760
+    )
+    history_max_response_bytes: int = Field(
+        default=3_145_728, ge=4096, le=52_428_800
+    )
+
     # Heavy-operation concurrency controls (P0-7)
     max_concurrent_heavy_ops: int = Field(default=2, ge=1, le=32)
     heavy_op_acquire_timeout_seconds: float = Field(default=15.0, ge=0.1, le=120.0)
@@ -137,6 +148,7 @@ class Settings(BaseSettings):
     rate_limit_queries_per_minute: int = Field(default=15, ge=1, le=10_000)
     rate_limit_uploads_per_minute: int = Field(default=10, ge=1, le=10_000)
     rate_limit_mutations_per_minute: int = Field(default=20, ge=1, le=10_000)
+    rate_limit_history_reads_per_minute: int = Field(default=60, ge=1, le=10_000)
     rate_limit_auth_failures_per_minute: int = Field(default=30, ge=1, le=10_000)
     rate_limit_max_buckets: int = Field(default=10_000, ge=100, le=1_000_000)
     # Comma-separated trusted reverse-proxy IPs or CIDRs (empty = never trust X-Forwarded-For)
@@ -218,6 +230,11 @@ class Settings(BaseSettings):
         """Fail fast on invalid configuration without exposing any secret values."""
         # Always validate explicit CORS origins if supplied (even in development).
         self.parsed_cors_origins()
+
+        if self.history_default_limit > self.history_max_limit:
+            raise ValueError(
+                "HISTORY_DEFAULT_LIMIT must be less than or equal to HISTORY_MAX_LIMIT."
+            )
 
         if not self.is_production:
             return

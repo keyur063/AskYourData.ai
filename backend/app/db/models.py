@@ -142,6 +142,11 @@ class QueryHistory(BaseModel):
     generated_sql: Optional[str] = None
     result_columns: Optional[list[Any]] = None
     result_rows: Optional[list[Any]] = None
+    confidence: Optional[float] = None
+    repaired: bool = False
+    truncated: bool = False
+    max_returned_rows: Optional[int] = None
+    result_row_count: Optional[int] = None
     error_message: Optional[str] = None
     created_at: datetime
 

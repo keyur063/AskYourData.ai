@@ -90,6 +90,7 @@ frontend/app/
   4. `db/schema-phase2-relationships-workspace-fk.sql` — workspace-scoped composite foreign keys on `relationships`
   5. `db/schema-phase2-catalog-tables-file-workspace-fk.sql` — workspace-scoped composite foreign key from `catalog_tables` to `files`
   6. `db/schema-phase2-metadata-permissions-and-workspace-fks.sql` — SH-4 SELECT-only authenticated metadata permissions / `user_api_keys` lockdown and SH-5 workspace-scoped composite FKs on `catalog_columns` and `llm_usage` (requires PostgreSQL 15+)
+  7. `db/schema-phase2-query-history.sql` — persistent query history metadata columns (`confidence`, `repaired`, `truncated`, `max_returned_rows`, `result_row_count`), tightened `query_history` SELECT RLS requiring both workspace membership and `user_id = auth.uid()`, and composite chronological index `(workspace_id, user_id, created_at DESC, request_id DESC)`
 - Supabase Storage bucket configuration (backend-managed via Dashboard → Storage):
   - Create a **private** bucket named `files` (`public = false`).
   - Set the bucket file size limit to **5 MiB** (`5,242,880` bytes, matching `MAX_FILE_SIZE_MB=5`).
@@ -144,6 +145,13 @@ DUCKDB_THREADS=1
 MAX_RETURNED_ROWS=1000
 MAX_QUERY_JOINS=3
 
+# Persistent query history storage & retrieval bounds
+HISTORY_DEFAULT_LIMIT=20
+HISTORY_MAX_LIMIT=50
+HISTORY_MAX_STORED_ROWS=200
+HISTORY_MAX_STORED_RESULT_BYTES=131072
+HISTORY_MAX_RESPONSE_BYTES=3145728
+
 # Heavy-operation concurrency
 MAX_CONCURRENT_HEAVY_OPS=2
 HEAVY_OP_ACQUIRE_TIMEOUT_SECONDS=15
@@ -154,6 +162,7 @@ RATE_LIMIT_WINDOW_SECONDS=60
 RATE_LIMIT_QUERIES_PER_MINUTE=15
 RATE_LIMIT_UPLOADS_PER_MINUTE=10
 RATE_LIMIT_MUTATIONS_PER_MINUTE=20
+RATE_LIMIT_HISTORY_READS_PER_MINUTE=60
 RATE_LIMIT_AUTH_FAILURES_PER_MINUTE=30
 RATE_LIMIT_MAX_BUCKETS=10000
 TRUSTED_PROXY_CIDRS=
@@ -164,8 +173,9 @@ TRUSTED_PROXY_CIDRS=
 - **Excel & CSV safety:** `.xlsx` archives are validated across ingestion, query execution, and relationship detection by streaming actual decompressed bytes (not trusting ZIP headers alone) and streaming-parsing worksheet XML for dimensions, actual cell counts, and merged-cell expansion before `openpyxl` materializes cell objects. CSV inputs are bounded to `MAX_CSV_COLUMNS` (default `500`) before `pandas.read_csv`.
 - **Upload limits:** File uploads are capped at `MAX_FILE_SIZE_MB` (default `5` MiB) via bounded chunked reads, and an ASGI pre-parsing body limit enforces `MAX_FILE_SIZE_MB + UPLOAD_MULTIPART_OVERHEAD_BYTES` (default `5` MiB + `256` KiB) on requests with or without `Content-Length`.
 - **DuckDB execution bounds:** Every query runs in a fresh in-memory DuckDB connection configured with `memory_limit=256MB`, `threads=1`, `max_temp_directory_size=0B`, `enable_external_access=false`, extension auto-install/auto-load/community/unsigned extensions disabled, `lock_configuration=true`, a `10`s interrupt timeout (`504`), a maximum of `3` joins, and bounded result fetching (`MAX_RETURNED_ROWS=1000`, surfaced via `truncated: true` and `X-Result-Truncated: true`). Output-row truncation caps response size only and is not relied upon to prevent intermediate join explosions (which are bounded by join/row/memory/timeout limits).
+- **Persistent query history:** Successful query executions only (including auto-repaired queries; excluding low-confidence fallbacks, write-intent rejections, errors, and timeouts) are persisted best-effort to `public.query_history` outside the heavy-op concurrency slot. Persistence failures are non-blocking and surface `history_saved: false` while still returning the computed answer. Each stored snapshot is capped at `HISTORY_MAX_STORED_ROWS=200` rows and `HISTORY_MAX_STORED_RESULT_BYTES=131072` (128 KiB) serialized JSONB with precision-preserving serialization; larger results retain question, SQL, columns, and metadata as a saved preview. Retrieval (`GET /workspaces/{id}/query-history`) is authenticated and RLS-enforced for both workspace membership and user ownership (`user_id = auth.uid()`), returns the most recent `HISTORY_DEFAULT_LIMIT=20` (max `HISTORY_MAX_LIMIT=50`) records fitting within the aggregate `HISTORY_MAX_RESPONSE_BYTES=3145728` (3 MiB) JSON budget via bounded batches, and requires zero LLM calls or SQL re-execution. Saved snapshots remain viewable even if source files are later deleted or the user removes their Groq API key. There is no automatic pruning or TTL deletion of older history rows.
 - **Concurrency & LLM bounds:** Synchronous Supabase, Groq, pandas, openpyxl, and DuckDB operations run off the FastAPI event loop. Heavy upload and query work is bounded to `MAX_CONCURRENT_HEAVY_OPS=2` concurrent operations per process (returning `503` with `Retry-After` when saturated while `/health` remains responsive). Groq calls use `GROQ_TIMEOUT_SECONDS=30`, `GROQ_MAX_RETRIES=2`, and `GROQ_MAX_OUTPUT_TOKENS=2048`.
-- **Rate limiting (single-process limitation & trusted proxies):** Rate limits (`15`/min queries, `10`/min uploads, `20`/min workspace/key mutations per authenticated user; `30`/min pre-auth/invalid-auth attempts per client IP; `/health` exempt) are stored in bounded, thread-safe process memory (`RATE_LIMIT_MAX_BUCKETS=10000`). Counters are **not** shared across multiple worker processes or replicas and reset on restart — run a single uvicorn worker until a shared store or edge rate limiter is deployed. `X-Forwarded-For` / `X-Real-IP` headers are **ignored** by default (`TRUSTED_PROXY_CIDRS=""`); only set `TRUSTED_PROXY_CIDRS` to the exact IP/CIDR of a trusted reverse proxy that overwrites/appends `X-Forwarded-For`. Always start Uvicorn with `--no-proxy-headers` because Uvicorn enables `ProxyHeadersMiddleware` (`trusted_hosts="127.0.0.1"`) by default, which otherwise rewrites `scope["client"]` from `X-Forwarded-For` before the application's `TRUSTED_PROXY_CIDRS` check runs.
+- **Rate limiting (single-process limitation & trusted proxies):** Rate limits (`15`/min queries, `10`/min uploads, `20`/min workspace/key mutations, `60`/min history reads per authenticated user; `30`/min pre-auth/invalid-auth attempts per client IP; `/health` exempt) are stored in bounded, thread-safe process memory (`RATE_LIMIT_MAX_BUCKETS=10000`). Counters are **not** shared across multiple worker processes or replicas and reset on restart — run a single uvicorn worker until a shared store or edge rate limiter is deployed. `X-Forwarded-For` / `X-Real-IP` headers are **ignored** by default (`TRUSTED_PROXY_CIDRS=""`); only set `TRUSTED_PROXY_CIDRS` to the exact IP/CIDR of a trusted reverse proxy that overwrites/appends `X-Forwarded-For`. Always start Uvicorn with `--no-proxy-headers` because Uvicorn enables `ProxyHeadersMiddleware` (`trusted_hosts="127.0.0.1"`) by default, which otherwise rewrites `scope["client"]` from `X-Forwarded-For` before the application's `TRUSTED_PROXY_CIDRS` check runs.
 
 Generate `ENCRYPTION_KEY` once (used to encrypt every user's stored Groq
 key — back it up somewhere safe, losing it makes stored keys
@@ -274,7 +284,7 @@ Container runtime properties:
 
 ### 4. Production deployment & smoke-test checklist
 
-1. **Database & Storage:** Confirm all 6 SQL migrations in `db/` are applied in order (`schema-lean.sql` → `schema-phase2-delta.sql` → `schema-phase2-catalog-tables-source-sheet.sql` → `schema-phase2-relationships-workspace-fk.sql` → `schema-phase2-catalog-tables-file-workspace-fk.sql` → `schema-phase2-metadata-permissions-and-workspace-fks.sql`) and the private `files` Storage bucket (5 MiB cap, CSV/XLSX MIME allowlist, zero `PUBLIC`/`anon`/`authenticated` `storage.objects` policies) is verified.
+1. **Database & Storage (apply migrations before deploying updated backend):** Confirm all 7 SQL migrations in `db/` are applied in order (`schema-lean.sql` → `schema-phase2-delta.sql` → `schema-phase2-catalog-tables-source-sheet.sql` → `schema-phase2-relationships-workspace-fk.sql` → `schema-phase2-catalog-tables-file-workspace-fk.sql` → `schema-phase2-metadata-permissions-and-workspace-fks.sql` → `schema-phase2-query-history.sql`) — Migration #7 **must** be applied to Supabase before deploying the updated backend so the new `query_history` metadata columns and tightened ownership RLS policy are live before history writes/reads begin. Confirm the private `files` Storage bucket (5 MiB cap, CSV/XLSX MIME allowlist, zero `PUBLIC`/`anon`/`authenticated` `storage.objects` policies) is verified.
 2. **Secrets & backup:** Confirm `ENCRYPTION_KEY` is backed up in your secret vault, `SUPABASE_SERVICE_ROLE_KEY` is absent from all frontend environments, and `CORS_ALLOWED_ORIGINS` matches the exact HTTPS frontend origin.
 3. **Health & surface lockdown:** Verify `GET /health` returns `200`, while `GET /docs`, `GET /redoc`, `GET /openapi.json`, and `GET /auth-test` return `404`.
 4. **CORS preflight:** Verify `OPTIONS /workspaces` from the allowed HTTPS frontend origin returns `200` with `Access-Control-Allow-Origin` matching that origin, and requests from an unlisted origin receive no `Access-Control-Allow-Origin` header.
